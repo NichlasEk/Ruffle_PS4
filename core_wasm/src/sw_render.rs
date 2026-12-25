@@ -286,6 +286,7 @@ pub struct SwRenderBackend {
     dims: ViewportDimensions,
     fb: Arc<Mutex<Vec<u32>>>,
     stencil: Vec<u8>,
+    stencil_dirty: bool,
     mask_depth: u8,
     mask_state: MaskState,
     blend_mode: BlendMode,
@@ -305,6 +306,7 @@ impl SwRenderBackend {
             dims,
             fb: fb.clone(),
             stencil: vec![0u8; (width as usize) * (height as usize)],
+            stencil_dirty: false,
             mask_depth: 0,
             mask_state: MaskState::Inactive,
             blend_mode: BlendMode::Normal,
@@ -958,6 +960,7 @@ impl CommandHandler for SwRenderBackend {
     }
 
     fn push_mask(&mut self) {
+        self.stencil_dirty = true;
         self.mask_depth = self.mask_depth.saturating_add(1);
         self.mask_state = MaskState::Writing;
     }
@@ -1041,7 +1044,10 @@ impl RenderBackend for SwRenderBackend {
             let mut fb = self.fb.lock().unwrap();
             fb.fill(col);
         }
-        self.stencil.fill(0);
+        if self.stencil_dirty {
+            self.stencil.fill(0);
+            self.stencil_dirty = false;
+        }
         self.mask_depth = 0;
         self.mask_state = MaskState::Inactive;
         self.blend_mode = BlendMode::Normal;

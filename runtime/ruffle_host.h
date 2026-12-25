@@ -5,6 +5,8 @@
 
 #define RUFFLE_FB_W 960
 #define RUFFLE_FB_H 540
+#define RUFFLE_GAME_W 640
+#define RUFFLE_GAME_H 360
 
 void ruffle_log_open(const char* path);
 void ruffle_log(const char* fmt, ...);

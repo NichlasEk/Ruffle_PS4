@@ -19,6 +19,8 @@ struct EngineState {
     width: u32,
     height: u32,
     fb_copy: Vec<u32>,
+    last_avm_us: u32,
+    last_ren_us: u32,
 }
 
 // WASM is single-threaded; host serializes all calls into the module.
@@ -61,6 +63,7 @@ pub extern "C" fn ps4_swf_load(data_ptr: *const u8, data_len: usize, width: u32,
         .with_movie(movie)
         .with_autoplay(true)
         .with_letterbox(Letterbox::On)
+        .with_quality(ruffle_render::quality::StageQuality::Medium)
         .with_viewport_dimensions(width, height, 1.0)
         .build();
 
@@ -73,6 +76,8 @@ pub extern "C" fn ps4_swf_load(data_ptr: *const u8, data_len: usize, width: u32,
         width,
         height,
         fb_copy,
+        last_avm_us: 0,
+        last_ren_us: 0,
     });
     0
 }
@@ -82,12 +87,18 @@ pub extern "C" fn ps4_swf_tick(dt_ms: f64) -> u32 {
     let mut guard = ENGINE.lock().unwrap();
     let Some(eng) = guard.as_mut() else { return 0 };
     let mut rendered = 0u32;
+    let t0 = std::time::Instant::now();
     {
         let mut p = eng.player.lock().unwrap();
         p.tick(FloatDuration::from_millis(dt_ms));
+        eng.last_avm_us = t0.elapsed().as_micros() as u32;
         if p.needs_render() {
+            let t1 = std::time::Instant::now();
             p.render();
+            eng.last_ren_us = t1.elapsed().as_micros() as u32;
             rendered = 1;
+        } else {
+            eng.last_ren_us = 0;
         }
     }
     if rendered != 0 {
@@ -97,6 +108,16 @@ pub extern "C" fn ps4_swf_tick(dt_ms: f64) -> u32 {
         }
     }
     rendered
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ps4_swf_last_avm_us() -> u32 {
+    ENGINE.lock().unwrap().as_ref().map_or(0, |e| e.last_avm_us)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ps4_swf_last_ren_us() -> u32 {
+    ENGINE.lock().unwrap().as_ref().map_or(0, |e| e.last_ren_us)
 }
 
 #[unsafe(no_mangle)]

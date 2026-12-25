@@ -206,24 +206,25 @@ int main(int argc, char** argv) {
     memcpy(g_core.w2c_memory.data + wasm_swf, swf_bytes, swf_size);
     free(swf_bytes);
 
-    int32_t rc = (int32_t)w2c_ruffle__core_ps4_swf_load(&g_core, wasm_swf, (u32)swf_size, RUFFLE_FB_W, RUFFLE_FB_H);
+    int32_t rc = (int32_t)w2c_ruffle__core_ps4_swf_load(&g_core, wasm_swf, (u32)swf_size, RUFFLE_GAME_W, RUFFLE_GAME_H);
     w2c_ruffle__core_ps4_free(&g_core, wasm_swf, (u32)swf_size);
     if (rc != 0) {
         ruffle_log("[MAIN] ps4_swf_load failed with %d", rc);
         ruffle_plat_shutdown();
         return 1;
     }
-    ruffle_log("[MAIN] SWF loaded OK! Entering 60 FPS loop.");
+    ruffle_log("[MAIN] SWF loaded OK (%dx%d)! Entering 60 FPS loop.", RUFFLE_GAME_W, RUFFLE_GAME_H);
 
     pthread_mutex_lock(&g_wasm_mutex);
     g_core_ready = true;
     pump_audio_locked();
     pthread_mutex_unlock(&g_wasm_mutex);
 
-    uint32_t* host_fb = (uint32_t*)calloc((size_t)RUFFLE_FB_W * RUFFLE_FB_H, 4);
+    uint32_t* host_fb = (uint32_t*)calloc((size_t)RUFFLE_GAME_W * RUFFLE_GAME_H, 4);
     double last_ms = ruffle_plat_now_ms();
     double perf_win_start = last_ms;
     double perf_tick_sum = 0.0, perf_tick_max = 0.0, perf_pres_sum = 0.0;
+    double perf_avm_sum = 0.0, perf_ren_sum = 0.0;
     int perf_loops = 0, perf_rendered = 0;
     bool first_frame = true;
 
@@ -237,11 +238,13 @@ int main(int argc, char** argv) {
         double t0 = ruffle_plat_now_ms();
         pthread_mutex_lock(&g_wasm_mutex);
         u32 rendered = w2c_ruffle__core_ps4_swf_tick(&g_core, dt);
+        u32 avm_us = w2c_ruffle__core_ps4_swf_last_avm_us(&g_core);
+        u32 ren_us = w2c_ruffle__core_ps4_swf_last_ren_us(&g_core);
         pump_audio_locked();
         if (rendered || first_frame) {
             u32 fb_ptr = w2c_ruffle__core_ps4_swf_get_fb(&g_core);
-            if (fb_ptr && (uint64_t)fb_ptr + (uint64_t)RUFFLE_FB_W * RUFFLE_FB_H * 4 <= g_core.w2c_memory.size) {
-                memcpy(host_fb, g_core.w2c_memory.data + fb_ptr, (size_t)RUFFLE_FB_W * RUFFLE_FB_H * 4);
+            if (fb_ptr && (uint64_t)fb_ptr + (uint64_t)RUFFLE_GAME_W * RUFFLE_GAME_H * 4 <= g_core.w2c_memory.size) {
+                memcpy(host_fb, g_core.w2c_memory.data + fb_ptr, (size_t)RUFFLE_GAME_W * RUFFLE_GAME_H * 4);
             }
         }
         pthread_mutex_unlock(&g_wasm_mutex);
@@ -249,6 +252,8 @@ int main(int argc, char** argv) {
 
         double tick_ms = t1 - t0;
         perf_tick_sum += tick_ms;
+        perf_avm_sum += (double)avm_us * 0.001;
+        perf_ren_sum += (double)ren_us * 0.001;
         if (tick_ms > perf_tick_max) perf_tick_max = tick_ms;
         perf_loops++;
 
@@ -258,7 +263,7 @@ int main(int argc, char** argv) {
 
         if (do_present) {
             if (rendered) perf_rendered++;
-            ruffle_plat_present(host_fb, RUFFLE_FB_W, RUFFLE_FB_H);
+            ruffle_plat_present(host_fb, RUFFLE_GAME_W, RUFFLE_GAME_H);
             double t2 = ruffle_plat_now_ms();
             perf_pres_sum += (t2 - t1);
         } else {
@@ -268,12 +273,15 @@ int main(int argc, char** argv) {
         if (perf_loops >= 120) {
             double win_ms = ruffle_plat_now_ms() - perf_win_start;
             double fps = (win_ms > 0.0) ? ((double)perf_rendered * 1000.0 / win_ms) : 0.0;
-            ruffle_log("[PERF] rendered_fps=%.1f (%d/%d) tick_avg=%.2fms tick_max=%.2fms pres_avg=%.2fms",
+            ruffle_log("[PERF] fps=%.1f (%d/%d) tick=%.2fms (avm=%.2fms ren=%.2fms) max=%.2fms pres=%.2fms",
                        fps, perf_rendered, perf_loops,
-                       perf_tick_sum / (double)perf_loops, perf_tick_max,
+                       perf_tick_sum / (double)perf_loops,
+                       perf_avm_sum / (double)perf_loops,
+                       perf_rendered > 0 ? perf_ren_sum / (double)perf_rendered : 0.0,
+                       perf_tick_max,
                        perf_rendered > 0 ? perf_pres_sum / (double)perf_rendered : 0.0);
             perf_win_start = ruffle_plat_now_ms();
-            perf_tick_sum = perf_tick_max = perf_pres_sum = 0.0;
+            perf_tick_sum = perf_tick_max = perf_pres_sum = perf_avm_sum = perf_ren_sum = 0.0;
             perf_loops = perf_rendered = 0;
         }
 

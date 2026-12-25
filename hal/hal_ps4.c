@@ -42,6 +42,8 @@ static char              g_current_label[160] = {0};
 
 static uint32_t*         g_ui_fb = NULL; /* 960x540 BGRA for launcher & pause overlay */
 static const uint32_t*   g_last_game_fb = NULL;
+static int               g_last_game_w = 0;
+static int               g_last_game_h = 0;
 
 /* Dedicated audio thread for libSceAudioOut */
 static int               g_audio_handle = -1;
@@ -239,24 +241,47 @@ void ruffle_plat_shutdown(void) {
 
 void ruffle_plat_present(const uint32_t* bgra_fb, int w, int h) {
     if (!g_vo_registered || !bgra_fb) return;
-    if (w != RUFFLE_FB_W || h != RUFFLE_FB_H) return;
-    g_last_game_fb = bgra_fb;
+    if (bgra_fb != g_ui_fb) {
+        g_last_game_fb = bgra_fb;
+        g_last_game_w = w;
+        g_last_game_h = h;
+    }
 
     int idx = (int)(g_vo_flips % VO_BUFFERS);
     uint32_t* dst = g_vo_scanout[idx];
 
-    /* Exact 2x2 upscale (960x540 -> 1920x1080), sequential L1->WC_GARLIC row writes */
-    static uint64_t row_buf[RUFFLE_FB_W];
-    for (int sy = 0; sy < RUFFLE_FB_H; sy++) {
-        const uint32_t* s = bgra_fb + (size_t)sy * RUFFLE_FB_W;
-        for (int sx = 0; sx < RUFFLE_FB_W; sx++) {
-            uint64_t c = (uint64_t)s[sx];
-            row_buf[sx] = c | (c << 32);
+    if (w == RUFFLE_FB_W && h == RUFFLE_FB_H) {
+        /* Exact 2x2 upscale (960x540 -> 1920x1080), sequential L1->WC_GARLIC row writes */
+        static uint64_t row_buf2[RUFFLE_FB_W];
+        for (int sy = 0; sy < RUFFLE_FB_H; sy++) {
+            const uint32_t* s = bgra_fb + (size_t)sy * RUFFLE_FB_W;
+            for (int sx = 0; sx < RUFFLE_FB_W; sx++) {
+                uint64_t c = (uint64_t)s[sx];
+                row_buf2[sx] = c | (c << 32);
+            }
+            uint32_t* d0 = dst + (size_t)(sy * 2) * VO_WIDTH;
+            uint32_t* d1 = d0 + VO_WIDTH;
+            memcpy(d0, row_buf2, sizeof(row_buf2));
+            memcpy(d1, row_buf2, sizeof(row_buf2));
         }
-        uint32_t* d0 = dst + (size_t)(sy * 2) * VO_WIDTH;
-        uint32_t* d1 = d0 + VO_WIDTH;
-        memcpy(d0, row_buf, sizeof(row_buf));
-        memcpy(d1, row_buf, sizeof(row_buf));
+    } else if (w == RUFFLE_GAME_W && h == RUFFLE_GAME_H) {
+        /* Exact 3x3 upscale (640x360 -> 1920x1080), sequential L1->WC_GARLIC row writes */
+        static uint32_t row_buf3[VO_WIDTH];
+        for (int sy = 0; sy < RUFFLE_GAME_H; sy++) {
+            const uint32_t* s = bgra_fb + (size_t)sy * RUFFLE_GAME_W;
+            uint32_t* o = row_buf3;
+            for (int sx = 0; sx < RUFFLE_GAME_W; sx++) {
+                uint32_t c = s[sx];
+                o[0] = c; o[1] = c; o[2] = c;
+                o += 3;
+            }
+            uint32_t* d0 = dst + (size_t)(sy * 3) * VO_WIDTH;
+            memcpy(d0,                row_buf3, sizeof(row_buf3));
+            memcpy(d0 + VO_WIDTH,     row_buf3, sizeof(row_buf3));
+            memcpy(d0 + VO_WIDTH * 2, row_buf3, sizeof(row_buf3));
+        }
+    } else {
+        return;
     }
 
     int cx = (int)(g_cur_x * 2.0f);
@@ -282,13 +307,19 @@ static bool ps4_run_pause_menu(void) {
     bool keep_running = true;
 
     for (;;) {
-        if (g_last_game_fb) {
-            for (size_t i = 0; i < (size_t)RUFFLE_FB_W * RUFFLE_FB_H; i++) {
-                uint32_t c = g_last_game_fb[i];
-                uint32_t r = ((c >> 16) & 0xFFu) >> 2;
-                uint32_t g = ((c >>  8) & 0xFFu) >> 2;
-                uint32_t b = ( c        & 0xFFu) >> 2;
-                g_ui_fb[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        if (g_last_game_fb && g_last_game_w > 0 && g_last_game_h > 0) {
+            for (int y = 0; y < RUFFLE_FB_H; y++) {
+                int sy = (y * g_last_game_h) / RUFFLE_FB_H;
+                const uint32_t* srow = g_last_game_fb + (size_t)sy * (size_t)g_last_game_w;
+                uint32_t* drow = g_ui_fb + (size_t)y * RUFFLE_FB_W;
+                for (int x = 0; x < RUFFLE_FB_W; x++) {
+                    int sx = (x * g_last_game_w) / RUFFLE_FB_W;
+                    uint32_t c = srow[sx];
+                    uint32_t r = ((c >> 16) & 0xFFu) >> 2;
+                    uint32_t g = ((c >>  8) & 0xFFu) >> 2;
+                    uint32_t b = ( c        & 0xFFu) >> 2;
+                    drow[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                }
             }
         } else {
             fb_fill_rect(g_ui_fb, 0, 0, RUFFLE_FB_W, RUFFLE_FB_H, 0xFF0A101Cu);
@@ -392,6 +423,8 @@ bool ruffle_plat_poll_events(void) {
     float rx = stick_curve(pad.rightStick.x);
     float ry = stick_curve(pad.rightStick.y);
     float speed = (cur & ORBIS_PAD_BUTTON_L2) ? 140.0f : 420.0f;
+    const double mx_scale = (double)RUFFLE_GAME_W / (double)RUFFLE_FB_W;
+    const double my_scale = (double)RUFFLE_GAME_H / (double)RUFFLE_FB_H;
     if (rx != 0.0f || ry != 0.0f) {
         g_cur_x += rx * speed * dt;
         g_cur_y += ry * speed * dt;
@@ -399,18 +432,18 @@ bool ruffle_plat_poll_events(void) {
         if (g_cur_y < 0) g_cur_y = 0;
         if (g_cur_x >= RUFFLE_FB_W) g_cur_x = RUFFLE_FB_W - 1;
         if (g_cur_y >= RUFFLE_FB_H) g_cur_y = RUFFLE_FB_H - 1;
-        ruffle_engine_mouse_move((double)g_cur_x, (double)g_cur_y);
+        ruffle_engine_mouse_move((double)g_cur_x * mx_scale, (double)g_cur_y * my_scale);
     }
 
     bool lmb_now  = (cur & (ORBIS_PAD_BUTTON_CROSS | ORBIS_PAD_BUTTON_L1)) != 0;
     bool lmb_prev = (g_prev_buttons & (ORBIS_PAD_BUTTON_CROSS | ORBIS_PAD_BUTTON_L1)) != 0;
     if (lmb_now != lmb_prev) {
-        ruffle_engine_mouse_button((double)g_cur_x, (double)g_cur_y, 0, lmb_now ? 1 : 0);
+        ruffle_engine_mouse_button((double)g_cur_x * mx_scale, (double)g_cur_y * my_scale, 0, lmb_now ? 1 : 0);
     }
     bool rmb_now  = (cur & ORBIS_PAD_BUTTON_CIRCLE) != 0;
     bool rmb_prev = (g_prev_buttons & ORBIS_PAD_BUTTON_CIRCLE) != 0;
     if (rmb_now != rmb_prev) {
-        ruffle_engine_mouse_button((double)g_cur_x, (double)g_cur_y, 2, rmb_now ? 1 : 0);
+        ruffle_engine_mouse_button((double)g_cur_x * mx_scale, (double)g_cur_y * my_scale, 2, rmb_now ? 1 : 0);
     }
 
     if (pad.leftStick.x < 80)  cur |= ORBIS_PAD_BUTTON_LEFT;
