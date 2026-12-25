@@ -86,12 +86,73 @@ fn bitmap_to_rgba(bitmap: Bitmap<'_>) -> (u32, u32, Vec<u8>) {
 }
 
 #[inline]
+fn is_identity_ct(ct: &ColorTransform) -> bool {
+    ct.r_multiply.to_f32() == 1.0
+        && ct.g_multiply.to_f32() == 1.0
+        && ct.b_multiply.to_f32() == 1.0
+        && ct.a_multiply.to_f32() == 1.0
+        && ct.r_add == 0
+        && ct.g_add == 0
+        && ct.b_add == 0
+        && ct.a_add == 0
+}
+
+#[inline]
 fn apply_color_transform(r: u8, g: u8, b: u8, a: u8, ct: &ColorTransform) -> (u8, u8, u8, u8) {
     let rf = (r as f32 * ct.r_multiply.to_f32() + ct.r_add as f32).clamp(0.0, 255.0) as u8;
     let gf = (g as f32 * ct.g_multiply.to_f32() + ct.g_add as f32).clamp(0.0, 255.0) as u8;
     let bf = (b as f32 * ct.b_multiply.to_f32() + ct.b_add as f32).clamp(0.0, 255.0) as u8;
     let af = (a as f32 * ct.a_multiply.to_f32() + ct.a_add as f32).clamp(0.0, 255.0) as u8;
     (rf, gf, bf, af)
+}
+
+/// Pre-bake a 256-entry ARGB8888 LUT with ColorTransform applied.
+/// Returns (lut, all_opaque).
+fn build_gradient_lut(grad: &Gradient, ct: &ColorTransform) -> ([u32; 256], bool) {
+    let mut lut = [0xFFFFFFFFu32; 256];
+    let recs = &grad.records;
+    if recs.is_empty() {
+        return (lut, true);
+    }
+    let id_ct = is_identity_ct(ct);
+    let mut all_opaque = true;
+    let mut seg = 0usize;
+    let last = recs.len() - 1;
+    for i in 0..256usize {
+        let ratio = i as f32;
+        while seg + 1 < recs.len() && ratio > recs[seg + 1].ratio as f32 {
+            seg += 1;
+        }
+        let (r, g, b, a) = if ratio <= recs[0].ratio as f32 {
+            let c = recs[0].color;
+            (c.r, c.g, c.b, c.a)
+        } else if seg >= last {
+            let c = recs[last].color;
+            (c.r, c.g, c.b, c.a)
+        } else {
+            let r0 = recs[seg].ratio as f32;
+            let r1 = recs[seg + 1].ratio as f32;
+            let frac = if r1 > r0 { (ratio - r0) / (r1 - r0) } else { 0.0 };
+            let c0 = recs[seg].color;
+            let c1 = recs[seg + 1].color;
+            (
+                (c0.r as f32 + (c1.r as f32 - c0.r as f32) * frac) as u8,
+                (c0.g as f32 + (c1.g as f32 - c0.g as f32) * frac) as u8,
+                (c0.b as f32 + (c1.b as f32 - c0.b as f32) * frac) as u8,
+                (c0.a as f32 + (c1.a as f32 - c0.a as f32) * frac) as u8,
+            )
+        };
+        let (fr, fg, fb, fa) = if id_ct {
+            (r, g, b, a)
+        } else {
+            apply_color_transform(r, g, b, a, ct)
+        };
+        if fa != 255 {
+            all_opaque = false;
+        }
+        lut[i] = ((fa as u32) << 24) | ((fr as u32) << 16) | ((fg as u32) << 8) | (fb as u32);
+    }
+    (lut, all_opaque)
 }
 
 #[inline]
@@ -354,7 +415,11 @@ impl SwRenderBackend {
         let sr = rgba.0 as u32;
         let sg = rgba.1 as u32;
         let sb = rgba.2 as u32;
-        let inv_a = 255u32 - rgba.3 as u32;
+        let sa = rgba.3 as u32;
+        let inv_a = 255u32 - sa;
+        let sr_a = sr * sa;
+        let sg_a = sg * sa;
+        let sb_a = sb * sa;
 
         for y in miny..=maxy {
             let mut fx0 = 0.0f32;
@@ -391,9 +456,9 @@ impl SwRenderBackend {
                             let dr = (d >> 16) & 0xFF;
                             let dg = (d >> 8) & 0xFF;
                             let db = d & 0xFF;
-                            let or = (sr + ((dr * inv_a) >> 8)).min(255);
-                            let og = (sg + ((dg * inv_a) >> 8)).min(255);
-                            let ob = (sb + ((db * inv_a) >> 8)).min(255);
+                            let or = (sr_a + dr * inv_a) >> 8;
+                            let og = (sg_a + dg * inv_a) >> 8;
+                            let ob = (sb_a + db * inv_a) >> 8;
                             *px = 0xFF000000 | (or << 16) | (og << 8) | ob;
                         }
                     } else {
@@ -506,22 +571,49 @@ impl SwRenderBackend {
                     let mut u = u_row + dx0 * du_dx;
                     let mut v = v_row + dx0 * dv_dx;
                     let row_base = (y as usize) * (fw as usize);
-                    for x in xl..=xr {
-                        let (sr, sg, sb, sa) = sample(u, v);
-                        Self::write_pixel(
-                            fb,
-                            stencil,
-                            row_base + x as usize,
-                            sr,
-                            sg,
-                            sb,
-                            sa,
-                            mask_state,
-                            mask_depth,
-                            blend_mode,
-                        );
-                        u += du_dx;
-                        v += dv_dx;
+                    if mask_state == MaskState::Inactive && matches!(blend_mode, BlendMode::Normal) {
+                        let s0 = row_base + xl as usize;
+                        let s1 = row_base + xr as usize;
+                        for px in &mut fb[s0..=s1] {
+                            let (sr, sg, sb, sa) = sample(u, v);
+                            if sa == 255 {
+                                *px = 0xFF000000
+                                    | ((sr as u32) << 16)
+                                    | ((sg as u32) << 8)
+                                    | (sb as u32);
+                            } else if sa > 0 {
+                                let d = *px;
+                                let dr = (d >> 16) & 0xFF;
+                                let dg = (d >> 8) & 0xFF;
+                                let db = d & 0xFF;
+                                let sa32 = sa as u32;
+                                let ia = 255 - sa32;
+                                let or = ((sr as u32) * sa32 + dr * ia) >> 8;
+                                let og = ((sg as u32) * sa32 + dg * ia) >> 8;
+                                let ob = ((sb as u32) * sa32 + db * ia) >> 8;
+                                *px = 0xFF000000 | (or << 16) | (og << 8) | ob;
+                            }
+                            u += du_dx;
+                            v += dv_dx;
+                        }
+                    } else {
+                        for x in xl..=xr {
+                            let (sr, sg, sb, sa) = sample(u, v);
+                            Self::write_pixel(
+                                fb,
+                                stencil,
+                                row_base + x as usize,
+                                sr,
+                                sg,
+                                sb,
+                                sa,
+                                mask_state,
+                                mask_depth,
+                                blend_mode,
+                            );
+                            u += du_dx;
+                            v += dv_dx;
+                        }
                     }
                 }
             }
@@ -680,32 +772,90 @@ impl CommandHandler for SwRenderBackend {
                 }
                 DrawType::Gradient { matrix: gm, gradient } => {
                     let grad = &sh.mesh.gradients[*gradient];
+                    let (lut, all_opaque) = build_gradient_lut(grad, ct);
+                    let gtype = grad.gradient_type;
+                    let rmode = grad.repeat_mode;
+                    let focal = grad.focal_point.to_f32().clamp(-0.98, 0.98);
+                    let fast_lin_pad = matches!(gtype, GradientType::Linear)
+                        && matches!(rmode, GradientSpread::Pad)
+                        && self.mask_state == MaskState::Inactive
+                        && matches!(self.blend_mode, BlendMode::Normal);
                     for tri in idxs.chunks_exact(3) {
-                        let a = &verts[tri[0] as usize];
-                        let b = &verts[tri[1] as usize];
-                        let c = &verts[tri[2] as usize];
-                        let p0 = Self::transform_pt(m, a.x, a.y);
-                        let p1 = Self::transform_pt(m, b.x, b.y);
-                        let p2 = Self::transform_pt(m, c.x, c.y);
+                        let i0 = tri[0] as usize;
+                        let i1 = tri[1] as usize;
+                        let i2 = tri[2] as usize;
+                        let a = &verts[i0];
+                        let b = &verts[i1];
+                        let c = &verts[i2];
+                        let p0 = pts[i0];
+                        let p1 = pts[i1];
+                        let p2 = pts[i2];
                         let uv0 = Self::uv_from_mat(gm, a.x, a.y);
                         let uv1 = Self::uv_from_mat(gm, b.x, b.y);
                         let uv2 = Self::uv_from_mat(gm, c.x, c.y);
-                        Self::raster_tri_uv(
-                            &mut fb,
-                            &mut self.stencil,
-                            fw,
-                            fh,
-                            (p0.0, p0.1, uv0.0, uv0.1),
-                            (p1.0, p1.1, uv1.0, uv1.1),
-                            (p2.0, p2.1, uv2.0, uv2.1),
-                            self.mask_state,
-                            self.mask_depth,
-                            self.blend_mode,
-                            |u, v| {
-                                let (r, g, b, a) = sample_gradient(grad, u, v);
-                                apply_color_transform(r, g, b, a, ct)
-                            },
-                        );
+                        if fast_lin_pad && all_opaque {
+                            Self::raster_tri_uv(
+                                &mut fb,
+                                &mut self.stencil,
+                                fw,
+                                fh,
+                                (p0.0, p0.1, uv0.0 * 255.0, 0.0),
+                                (p1.0, p1.1, uv1.0 * 255.0, 0.0),
+                                (p2.0, p2.1, uv2.0 * 255.0, 0.0),
+                                self.mask_state,
+                                self.mask_depth,
+                                self.blend_mode,
+                                |u255, _v| {
+                                    let idx = (u255 as i32).clamp(0, 255) as usize;
+                                    let c = lut[idx];
+                                    (((c >> 16) & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, (c & 0xFF) as u8, 255)
+                                },
+                            );
+                        } else {
+                            Self::raster_tri_uv(
+                                &mut fb,
+                                &mut self.stencil,
+                                fw,
+                                fh,
+                                (p0.0, p0.1, uv0.0, uv0.1),
+                                (p1.0, p1.1, uv1.0, uv1.1),
+                                (p2.0, p2.1, uv2.0, uv2.1),
+                                self.mask_state,
+                                self.mask_depth,
+                                self.blend_mode,
+                                |u, v| {
+                                    let mut t = match gtype {
+                                        GradientType::Linear => u,
+                                        GradientType::Radial => {
+                                            let dx = u * 2.0 - 1.0;
+                                            let dy = v * 2.0 - 1.0;
+                                            (dx * dx + dy * dy).sqrt()
+                                        }
+                                        GradientType::Focal => {
+                                            let dx = u * 2.0 - 1.0 - focal;
+                                            let dy = v * 2.0 - 1.0;
+                                            (dx * dx + dy * dy).sqrt()
+                                        }
+                                    };
+                                    t = match rmode {
+                                        GradientSpread::Pad => t.clamp(0.0, 1.0),
+                                        GradientSpread::Repeat => t.rem_euclid(1.0),
+                                        GradientSpread::Reflect => {
+                                            let r = t.rem_euclid(2.0);
+                                            if r > 1.0 { 2.0 - r } else { r }
+                                        }
+                                    };
+                                    let idx = ((t * 255.0) as i32).clamp(0, 255) as usize;
+                                    let c = lut[idx];
+                                    (
+                                        ((c >> 16) & 0xFF) as u8,
+                                        ((c >> 8) & 0xFF) as u8,
+                                        (c & 0xFF) as u8,
+                                        ((c >> 24) & 0xFF) as u8,
+                                    )
+                                },
+                            );
+                        }
                     }
                 }
                 DrawType::Bitmap(bm_draw) => {
@@ -724,13 +874,17 @@ impl CommandHandler for SwRenderBackend {
                     let src = rgba_guard.as_slice();
                     let gm = &bm_draw.matrix;
                     let repeating = bm_draw.is_repeating;
+                    let id_ct = is_identity_ct(ct);
                     for tri in idxs.chunks_exact(3) {
-                        let a = &verts[tri[0] as usize];
-                        let b = &verts[tri[1] as usize];
-                        let c = &verts[tri[2] as usize];
-                        let p0 = Self::transform_pt(m, a.x, a.y);
-                        let p1 = Self::transform_pt(m, b.x, b.y);
-                        let p2 = Self::transform_pt(m, c.x, c.y);
+                        let i0 = tri[0] as usize;
+                        let i1 = tri[1] as usize;
+                        let i2 = tri[2] as usize;
+                        let a = &verts[i0];
+                        let b = &verts[i1];
+                        let c = &verts[i2];
+                        let p0 = pts[i0];
+                        let p1 = pts[i1];
+                        let p2 = pts[i2];
                         let uv0 = Self::uv_from_mat(gm, a.x, a.y);
                         let uv1 = Self::uv_from_mat(gm, b.x, b.y);
                         let uv2 = Self::uv_from_mat(gm, c.x, c.y);
@@ -751,7 +905,11 @@ impl CommandHandler for SwRenderBackend {
                                 let tx = ((uu * bw as f32) as i32).clamp(0, bw as i32 - 1) as usize;
                                 let ty = ((vv * bh as f32) as i32).clamp(0, bh as i32 - 1) as usize;
                                 let i = (ty * bw as usize + tx) * 4;
-                                apply_color_transform(src[i], src[i + 1], src[i + 2], src[i + 3], ct)
+                                if id_ct {
+                                    (src[i], src[i + 1], src[i + 2], src[i + 3])
+                                } else {
+                                    apply_color_transform(src[i], src[i + 1], src[i + 2], src[i + 3], ct)
+                                }
                             },
                         );
                     }
