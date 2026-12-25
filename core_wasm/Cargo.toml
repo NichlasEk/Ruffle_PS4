@@ -1,0 +1,18 @@
+[package]
+name = "ruffle_ps4_core"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ruffle_core = { path = "../third_party/ruffle/core", features = ["lzma", "mp3", "nellymoser", "audio", "default_font"] }
+ruffle_render = { path = "../third_party/ruffle/render", features = ["tessellator"] }
+ruffle_common = { path = "../third_party/ruffle/core/common" }
+swf = { path = "../third_party/ruffle/swf" }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+panic = "abort"

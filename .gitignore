@@ -1,0 +1,25 @@
+# Build artifacts and generated C from wasm2c
+build/
+build-linux/
+build-ps4/
+generated/
+target/
+
+# Third-party repos & game data (never commit)
+third_party/
+games/
+saves/
+
+# PS4 packages and binaries
+*.pkg
+*.oelf
+*.self
+*.bin
+*.wasm
+*.swf
+
+# Editor / OS
+.vscode/
+.DS_Store
+__pycache__/
+*.pyc
