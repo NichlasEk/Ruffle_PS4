@@ -55,7 +55,10 @@ void ruffle_log(const char* fmt, ...) {
     pthread_mutex_unlock(&g_log_mutex);
 }
 
+static volatile bool g_cursor_dirty = false;
+
 void ruffle_engine_mouse_move(double x, double y) {
+    g_cursor_dirty = true;
     pthread_mutex_lock(&g_wasm_mutex);
     if (g_core_ready) {
         w2c_ruffle__core_ps4_swf_mouse_move(&g_core, x, y);
@@ -217,8 +220,12 @@ int main(int argc, char** argv) {
     pump_audio_locked();
     pthread_mutex_unlock(&g_wasm_mutex);
 
-    uint32_t* host_fb = (uint32_t*)malloc((size_t)RUFFLE_FB_W * RUFFLE_FB_H * 4);
+    uint32_t* host_fb = (uint32_t*)calloc((size_t)RUFFLE_FB_W * RUFFLE_FB_H, 4);
     double last_ms = ruffle_plat_now_ms();
+    double perf_win_start = last_ms;
+    double perf_tick_sum = 0.0, perf_tick_max = 0.0, perf_pres_sum = 0.0;
+    int perf_loops = 0, perf_rendered = 0;
+    bool first_frame = true;
 
     while (ruffle_plat_poll_events()) {
         double now = ruffle_plat_now_ms();
@@ -227,21 +234,55 @@ int main(int argc, char** argv) {
         if (dt < 1.0) dt = 1.0;
         if (dt > 50.0) dt = 50.0;
 
+        double t0 = ruffle_plat_now_ms();
         pthread_mutex_lock(&g_wasm_mutex);
-        w2c_ruffle__core_ps4_swf_tick(&g_core, dt);
+        u32 rendered = w2c_ruffle__core_ps4_swf_tick(&g_core, dt);
         pump_audio_locked();
-        u32 fb_ptr = w2c_ruffle__core_ps4_swf_get_fb(&g_core);
-        if (fb_ptr && (uint64_t)fb_ptr + (uint64_t)RUFFLE_FB_W * RUFFLE_FB_H * 4 <= g_core.w2c_memory.size) {
-            memcpy(host_fb, g_core.w2c_memory.data + fb_ptr, (size_t)RUFFLE_FB_W * RUFFLE_FB_H * 4);
+        if (rendered || first_frame) {
+            u32 fb_ptr = w2c_ruffle__core_ps4_swf_get_fb(&g_core);
+            if (fb_ptr && (uint64_t)fb_ptr + (uint64_t)RUFFLE_FB_W * RUFFLE_FB_H * 4 <= g_core.w2c_memory.size) {
+                memcpy(host_fb, g_core.w2c_memory.data + fb_ptr, (size_t)RUFFLE_FB_W * RUFFLE_FB_H * 4);
+            }
         }
         pthread_mutex_unlock(&g_wasm_mutex);
+        double t1 = ruffle_plat_now_ms();
 
-        ruffle_plat_present(host_fb, RUFFLE_FB_W, RUFFLE_FB_H);
+        double tick_ms = t1 - t0;
+        perf_tick_sum += tick_ms;
+        if (tick_ms > perf_tick_max) perf_tick_max = tick_ms;
+        perf_loops++;
 
+        bool do_present = (rendered != 0) || first_frame || g_cursor_dirty;
+        g_cursor_dirty = false;
+        first_frame = false;
+
+        if (do_present) {
+            if (rendered) perf_rendered++;
+            ruffle_plat_present(host_fb, RUFFLE_FB_W, RUFFLE_FB_H);
+            double t2 = ruffle_plat_now_ms();
+            perf_pres_sum += (t2 - t1);
+        } else {
+            ruffle_plat_sleep_ms(2);
+        }
+
+        if (perf_loops >= 120) {
+            double win_ms = ruffle_plat_now_ms() - perf_win_start;
+            double fps = (win_ms > 0.0) ? ((double)perf_rendered * 1000.0 / win_ms) : 0.0;
+            ruffle_log("[PERF] rendered_fps=%.1f (%d/%d) tick_avg=%.2fms tick_max=%.2fms pres_avg=%.2fms",
+                       fps, perf_rendered, perf_loops,
+                       perf_tick_sum / (double)perf_loops, perf_tick_max,
+                       perf_rendered > 0 ? perf_pres_sum / (double)perf_rendered : 0.0);
+            perf_win_start = ruffle_plat_now_ms();
+            perf_tick_sum = perf_tick_max = perf_pres_sum = 0.0;
+            perf_loops = perf_rendered = 0;
+        }
+
+#ifndef __PS4__
         double frame_ms = ruffle_plat_now_ms() - now;
         if (frame_ms < 15.0) {
             ruffle_plat_sleep_ms((int)(16.0 - frame_ms));
         }
+#endif
     }
 
     pthread_mutex_lock(&g_wasm_mutex);

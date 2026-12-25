@@ -78,20 +78,25 @@ pub extern "C" fn ps4_swf_load(data_ptr: *const u8, data_len: usize, width: u32,
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn ps4_swf_tick(dt_ms: f64) {
+pub extern "C" fn ps4_swf_tick(dt_ms: f64) -> u32 {
     let mut guard = ENGINE.lock().unwrap();
-    let Some(eng) = guard.as_mut() else { return };
+    let Some(eng) = guard.as_mut() else { return 0 };
+    let mut rendered = 0u32;
     {
         let mut p = eng.player.lock().unwrap();
         p.tick(FloatDuration::from_millis(dt_ms));
         if p.needs_render() {
             p.render();
+            rendered = 1;
         }
     }
-    let fb = eng.fb.lock().unwrap();
-    if eng.fb_copy.len() == fb.len() {
-        eng.fb_copy.copy_from_slice(&fb);
+    if rendered != 0 {
+        let fb = eng.fb.lock().unwrap();
+        if eng.fb_copy.len() == fb.len() {
+            eng.fb_copy.copy_from_slice(&fb);
+        }
     }
+    rendered
 }
 
 #[unsafe(no_mangle)]

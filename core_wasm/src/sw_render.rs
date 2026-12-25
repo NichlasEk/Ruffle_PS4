@@ -213,7 +213,7 @@ fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
     (cx - ax) * (by - ay) - (cy - ay) * (bx - ax)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum MaskState {
     Inactive,
     Writing,
@@ -229,6 +229,7 @@ pub struct SwRenderBackend {
     mask_state: MaskState,
     blend_mode: BlendMode,
     tessellator: ShapeTessellator,
+    tmp_pts: Vec<(f32, f32)>,
 }
 
 impl SwRenderBackend {
@@ -247,6 +248,7 @@ impl SwRenderBackend {
             mask_state: MaskState::Inactive,
             blend_mode: BlendMode::Normal,
             tessellator: ShapeTessellator::new(),
+            tmp_pts: Vec::with_capacity(256),
         };
         (backend, fb)
     }
@@ -300,6 +302,9 @@ impl SwRenderBackend {
         mask_depth: u8,
         blend_mode: BlendMode,
     ) {
+        if rgba.3 == 0 && matches!(mask_state, MaskState::Inactive | MaskState::Active) {
+            return;
+        }
         let mut area = edge_fn(p0.0, p0.1, p1.0, p1.1, p2.0, p2.1);
         if area.abs() < 0.001 {
             return;
@@ -335,6 +340,22 @@ impl SwRenderBackend {
         let mut w2_row = edge_fn(p0.0, p0.1, p1.0, p1.1, px0, py0) * inv_area;
 
         let span_max = (maxx - minx) as f32;
+        let fast_opaque = mask_state == MaskState::Inactive
+            && matches!(blend_mode, BlendMode::Normal)
+            && rgba.3 == 255;
+        let fast_alpha = mask_state == MaskState::Inactive
+            && matches!(blend_mode, BlendMode::Normal)
+            && rgba.3 > 0
+            && rgba.3 < 255;
+        let packed_opaque = 0xFF000000u32
+            | ((rgba.0 as u32) << 16)
+            | ((rgba.1 as u32) << 8)
+            | (rgba.2 as u32);
+        let sr = rgba.0 as u32;
+        let sg = rgba.1 as u32;
+        let sb = rgba.2 as u32;
+        let inv_a = 255u32 - rgba.3 as u32;
+
         for y in miny..=maxy {
             let mut fx0 = 0.0f32;
             let mut fx1 = span_max;
@@ -360,19 +381,36 @@ impl SwRenderBackend {
                 let xr = (minx + fx1.floor() as i32).min(maxx);
                 if xl <= xr {
                     let row_base = (y as usize) * (fw as usize);
-                    for x in xl..=xr {
-                        Self::write_pixel(
-                            fb,
-                            stencil,
-                            row_base + x as usize,
-                            rgba.0,
-                            rgba.1,
-                            rgba.2,
-                            rgba.3,
-                            mask_state,
-                            mask_depth,
-                            blend_mode,
-                        );
+                    let s0 = row_base + xl as usize;
+                    let s1 = row_base + xr as usize;
+                    if fast_opaque {
+                        fb[s0..=s1].fill(packed_opaque);
+                    } else if fast_alpha {
+                        for px in &mut fb[s0..=s1] {
+                            let d = *px;
+                            let dr = (d >> 16) & 0xFF;
+                            let dg = (d >> 8) & 0xFF;
+                            let db = d & 0xFF;
+                            let or = (sr + ((dr * inv_a) >> 8)).min(255);
+                            let og = (sg + ((dg * inv_a) >> 8)).min(255);
+                            let ob = (sb + ((db * inv_a) >> 8)).min(255);
+                            *px = 0xFF000000 | (or << 16) | (og << 8) | ob;
+                        }
+                    } else {
+                        for x in xl..=xr {
+                            Self::write_pixel(
+                                fb,
+                                stencil,
+                                row_base + x as usize,
+                                rgba.0,
+                                rgba.1,
+                                rgba.2,
+                                rgba.3,
+                                mask_state,
+                                mask_depth,
+                                blend_mode,
+                            );
+                        }
                     }
                 }
             }
@@ -611,24 +649,28 @@ impl CommandHandler for SwRenderBackend {
         for (draw_idx, draw) in sh.mesh.draws.iter().enumerate() {
             let verts = &draw.vertices;
             let idxs = &draw.indices;
+            self.tmp_pts.clear();
+            self.tmp_pts.reserve(verts.len());
+            for v in verts {
+                self.tmp_pts.push(Self::transform_pt(m, v.x, v.y));
+            }
+            let pts = &self.tmp_pts;
             match &draw.draw_type {
                 DrawType::Color => {
                     for tri in idxs.chunks_exact(3) {
-                        let a = &verts[tri[0] as usize];
-                        let b = &verts[tri[1] as usize];
-                        let c = &verts[tri[2] as usize];
+                        let i0 = tri[0] as usize;
+                        let i1 = tri[1] as usize;
+                        let i2 = tri[2] as usize;
+                        let a = &verts[i0];
                         let rgba = apply_color_transform(a.color.r, a.color.g, a.color.b, a.color.a, ct);
-                        let p0 = Self::transform_pt(m, a.x, a.y);
-                        let p1 = Self::transform_pt(m, b.x, b.y);
-                        let p2 = Self::transform_pt(m, c.x, c.y);
                         Self::raster_tri_solid(
                             &mut fb,
                             &mut self.stencil,
                             fw,
                             fh,
-                            p0,
-                            p1,
-                            p2,
+                            pts[i0],
+                            pts[i1],
+                            pts[i2],
                             rgba,
                             self.mask_state,
                             self.mask_depth,

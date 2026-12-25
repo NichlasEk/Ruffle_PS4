@@ -245,16 +245,18 @@ void ruffle_plat_present(const uint32_t* bgra_fb, int w, int h) {
     int idx = (int)(g_vo_flips % VO_BUFFERS);
     uint32_t* dst = g_vo_scanout[idx];
 
-    /* Exact 2x2 upscale (960x540 -> 1920x1080), pure write-only to WC_GARLIC */
+    /* Exact 2x2 upscale (960x540 -> 1920x1080), sequential L1->WC_GARLIC row writes */
+    static uint64_t row_buf[RUFFLE_FB_W];
     for (int sy = 0; sy < RUFFLE_FB_H; sy++) {
         const uint32_t* s = bgra_fb + (size_t)sy * RUFFLE_FB_W;
+        for (int sx = 0; sx < RUFFLE_FB_W; sx++) {
+            uint64_t c = (uint64_t)s[sx];
+            row_buf[sx] = c | (c << 32);
+        }
         uint32_t* d0 = dst + (size_t)(sy * 2) * VO_WIDTH;
         uint32_t* d1 = d0 + VO_WIDTH;
-        for (int sx = 0; sx < RUFFLE_FB_W; sx++) {
-            uint32_t c = s[sx];
-            d0[sx * 2] = c; d0[sx * 2 + 1] = c;
-            d1[sx * 2] = c; d1[sx * 2 + 1] = c;
-        }
+        memcpy(d0, row_buf, sizeof(row_buf));
+        memcpy(d1, row_buf, sizeof(row_buf));
     }
 
     int cx = (int)(g_cur_x * 2.0f);
