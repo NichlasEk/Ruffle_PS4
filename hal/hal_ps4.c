@@ -420,15 +420,17 @@ bool ruffle_plat_poll_events(void) {
     g_prev_buttons = cur;
 
     static const struct { uint32_t mask; uint32_t kc; } kmap[] = {
-        { ORBIS_PAD_BUTTON_LEFT,     37 },
-        { ORBIS_PAD_BUTTON_UP,       38 },
-        { ORBIS_PAD_BUTTON_RIGHT,    39 },
-        { ORBIS_PAD_BUTTON_DOWN,     40 },
-        { ORBIS_PAD_BUTTON_TRIANGLE, 32 },
-        { ORBIS_PAD_BUTTON_SQUARE,   69 },
-        { ORBIS_PAD_BUTTON_R1,       69 },
-        { ORBIS_PAD_BUTTON_R2,       13 },
-        { ORBIS_PAD_BUTTON_OPTIONS,  27 },
+        { ORBIS_PAD_BUTTON_LEFT,     37 }, /* ArrowLeft */
+        { ORBIS_PAD_BUTTON_UP,       38 }, /* ArrowUp */
+        { ORBIS_PAD_BUTTON_RIGHT,    39 }, /* ArrowRight */
+        { ORBIS_PAD_BUTTON_DOWN,     40 }, /* ArrowDown */
+        { ORBIS_PAD_BUTTON_SQUARE,   65 }, /* A (shoot in Alien Hominid / Flash games) */
+        { ORBIS_PAD_BUTTON_R1,       65 }, /* A (shoot with R1 too) */
+        { ORBIS_PAD_BUTTON_CROSS,    83 }, /* S (jump in Alien Hominid) */
+        { ORBIS_PAD_BUTTON_CIRCLE,   68 }, /* D (grenade / special) */
+        { ORBIS_PAD_BUTTON_TRIANGLE, 32 }, /* Space */
+        { ORBIS_PAD_BUTTON_R2,       13 }, /* Enter */
+        { ORBIS_PAD_BUTTON_OPTIONS,  27 }, /* Escape */
     };
     for (size_t i = 0; i < sizeof(kmap) / sizeof(kmap[0]); i++) {
         if (changed & kmap[i].mask) {
