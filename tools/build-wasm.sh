@@ -2,10 +2,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WASM2C="${WASM2C:-/run/media/nichlas/Liteon500MB/FMan_PS4/third_party/wabt/build/wasm2c}"
+WASM2C="${WASM2C:-$(command -v wasm2c || true)}"
 
-if [[ ! -x "$WASM2C" ]]; then
-    echo "ERROR: wasm2c not found at $WASM2C (set WASM2C=/path/to/wasm2c)" >&2
+if [[ -z "$WASM2C" || ! -x "$WASM2C" ]]; then
+    echo "ERROR: wasm2c not found in PATH (install wabt or set WASM2C=/path/to/wasm2c)" >&2
     exit 1
 fi
 
