@@ -19,6 +19,15 @@ static bool g_core_ready = false;
 static u32 g_audio_wasm_buf = 0;
 static u32 g_audio_wasm_frames = 0;
 
+/* Ring buffer (16384 stereo frames @ 48 kHz = ~341 ms) decoupled from WASM mutex */
+#define AUDIO_RING_FRAMES 16384u
+#define AUDIO_RING_MASK   (AUDIO_RING_FRAMES - 1u)
+#define AUDIO_TARGET_FILL 3072u /* ~64 ms buffered ahead */
+static int16_t g_audio_ring[AUDIO_RING_FRAMES * 2];
+static uint32_t g_audio_r = 0;
+static uint32_t g_audio_w = 0;
+static pthread_mutex_t g_audio_ring_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 void ruffle_log_open(const char* path) {
     if (!path || !path[0]) return;
     pthread_mutex_lock(&g_log_mutex);
@@ -70,31 +79,60 @@ void ruffle_engine_key(uint32_t code, uint32_t down) {
     pthread_mutex_unlock(&g_wasm_mutex);
 }
 
-void ruffle_engine_mix_audio(int16_t* out_stereo, uint32_t frames) {
-    if (!out_stereo || frames == 0) return;
-    if (pthread_mutex_trylock(&g_wasm_mutex) != 0) {
-        memset(out_stereo, 0, (size_t)frames * 4);
-        return;
-    }
-    if (!g_core_ready) {
-        pthread_mutex_unlock(&g_wasm_mutex);
-        memset(out_stereo, 0, (size_t)frames * 4);
-        return;
-    }
-    if (frames > g_audio_wasm_frames) {
+/* Called on main thread while g_wasm_mutex is held */
+static void pump_audio_locked(void) {
+    if (!g_core_ready) return;
+    pthread_mutex_lock(&g_audio_ring_mutex);
+    uint32_t buffered = g_audio_w - g_audio_r;
+    pthread_mutex_unlock(&g_audio_ring_mutex);
+    if (buffered >= AUDIO_TARGET_FILL) return;
+
+    uint32_t need = AUDIO_TARGET_FILL - buffered;
+    if (need > 2048u) need = 2048u;
+
+    if (need > g_audio_wasm_frames) {
         if (g_audio_wasm_buf) {
             w2c_ruffle__core_ps4_free(&g_core, g_audio_wasm_buf, g_audio_wasm_frames * 4);
         }
-        g_audio_wasm_buf = w2c_ruffle__core_ps4_alloc(&g_core, frames * 4);
-        g_audio_wasm_frames = g_audio_wasm_buf ? frames : 0;
+        u32 alloc_frames = 2048u;
+        g_audio_wasm_buf = w2c_ruffle__core_ps4_alloc(&g_core, alloc_frames * 4);
+        g_audio_wasm_frames = g_audio_wasm_buf ? alloc_frames : 0;
     }
-    if (g_audio_wasm_buf && (uint64_t)g_audio_wasm_buf + (uint64_t)frames * 4 <= g_core.w2c_memory.size) {
-        w2c_ruffle__core_ps4_swf_mix_audio(&g_core, g_audio_wasm_buf, frames);
-        memcpy(out_stereo, g_core.w2c_memory.data + g_audio_wasm_buf, (size_t)frames * 4);
-    } else {
-        memset(out_stereo, 0, (size_t)frames * 4);
+    if (!g_audio_wasm_buf || (uint64_t)g_audio_wasm_buf + (uint64_t)need * 4 > g_core.w2c_memory.size) {
+        return;
     }
-    pthread_mutex_unlock(&g_wasm_mutex);
+
+    w2c_ruffle__core_ps4_swf_mix_audio(&g_core, g_audio_wasm_buf, need);
+    const int16_t* src = (const int16_t*)(g_core.w2c_memory.data + g_audio_wasm_buf);
+
+    pthread_mutex_lock(&g_audio_ring_mutex);
+    uint32_t w = g_audio_w;
+    for (uint32_t i = 0; i < need; i++) {
+        uint32_t idx = (w + i) & AUDIO_RING_MASK;
+        g_audio_ring[idx * 2]     = src[i * 2];
+        g_audio_ring[idx * 2 + 1] = src[i * 2 + 1];
+    }
+    g_audio_w = w + need;
+    pthread_mutex_unlock(&g_audio_ring_mutex);
+}
+
+void ruffle_engine_mix_audio(int16_t* out_stereo, uint32_t frames) {
+    if (!out_stereo || frames == 0) return;
+    pthread_mutex_lock(&g_audio_ring_mutex);
+    uint32_t r = g_audio_r;
+    uint32_t avail = g_audio_w - r;
+    uint32_t take = (avail < frames) ? avail : frames;
+    for (uint32_t i = 0; i < take; i++) {
+        uint32_t idx = (r + i) & AUDIO_RING_MASK;
+        out_stereo[i * 2]     = g_audio_ring[idx * 2];
+        out_stereo[i * 2 + 1] = g_audio_ring[idx * 2 + 1];
+    }
+    g_audio_r = r + take;
+    pthread_mutex_unlock(&g_audio_ring_mutex);
+
+    if (take < frames) {
+        memset(out_stereo + (size_t)take * 2, 0, (size_t)(frames - take) * 4);
+    }
 }
 
 static uint8_t* read_entire_file(const char* path, size_t* out_size) {
@@ -176,6 +214,7 @@ int main(int argc, char** argv) {
 
     pthread_mutex_lock(&g_wasm_mutex);
     g_core_ready = true;
+    pump_audio_locked();
     pthread_mutex_unlock(&g_wasm_mutex);
 
     uint32_t* host_fb = (uint32_t*)malloc((size_t)RUFFLE_FB_W * RUFFLE_FB_H * 4);
@@ -190,6 +229,7 @@ int main(int argc, char** argv) {
 
         pthread_mutex_lock(&g_wasm_mutex);
         w2c_ruffle__core_ps4_swf_tick(&g_core, dt);
+        pump_audio_locked();
         u32 fb_ptr = w2c_ruffle__core_ps4_swf_get_fb(&g_core);
         if (fb_ptr && (uint64_t)fb_ptr + (uint64_t)RUFFLE_FB_W * RUFFLE_FB_H * 4 <= g_core.w2c_memory.size) {
             memcpy(host_fb, g_core.w2c_memory.data + fb_ptr, (size_t)RUFFLE_FB_W * RUFFLE_FB_H * 4);

@@ -51,9 +51,9 @@ static bool              g_audio_started = false;
 
 static void* ps4_audio_thread_fn(void* arg) {
     (void)arg;
-    int16_t buf[512 * 2];
+    int16_t buf[1024 * 2];
     while (g_audio_running) {
-        ruffle_engine_mix_audio(buf, 512);
+        ruffle_engine_mix_audio(buf, 1024);
         sceAudioOutOutput(g_audio_handle, buf);
     }
     return NULL;
@@ -63,7 +63,7 @@ static void ps4_audio_init(void) {
     sceAudioOutInit();
     g_audio_handle = sceAudioOutOpen(ORBIS_USER_SERVICE_USER_ID_SYSTEM,
                                      ORBIS_AUDIO_OUT_PORT_TYPE_MAIN,
-                                     0, 512, 48000,
+                                     0, 1024, 48000,
                                      ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
     if (g_audio_handle >= 0) {
         g_audio_running = true;
