@@ -25,7 +25,7 @@ set(RUFFLE_SRCS
 set_source_files_properties(runtime/raster.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-math-errno")
 
 if(RUFFLE_TARGET_PS4)
-    list(APPEND RUFFLE_SRCS hal/hal_ps4.c)
+    list(APPEND RUFFLE_SRCS hal/hal_ps4.c hal/av_player.c hal/media.c)
     add_executable(ruffle_ps4.elf ${RUFFLE_SRCS})
     target_compile_definitions(ruffle_ps4.elf PRIVATE __PS4__=1 WASM_RT_USE_MMAP=0)
     target_include_directories(ruffle_ps4.elf PRIVATE
@@ -46,7 +46,7 @@ if(RUFFLE_TARGET_PS4)
         "${OO_PS4_TOOLCHAIN}/lib/crt1.o"
     )
     target_link_libraries(ruffle_ps4.elf PRIVATE
-        c kernel SceVideoOut ScePad SceUserService SceAudioOut SceSysmodule SceSystemService
+        c kernel SceVideoOut ScePad SceUserService SceAudioOut SceSysmodule SceSystemService SceAvPlayer
     )
 else()
     find_package(PkgConfig REQUIRED)

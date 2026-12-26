@@ -42,3 +42,16 @@ Unchanged scenes benefit especially from frame reuse. The renderer compares hand
 - `python3 tests/check-scenes.py` compared 120 frame hashes per generated movie against the baseline. All ten matched. It also checked every pixel of the 4:3 and stretched 16:9 screenshots. An SDL input test switched twice with F9.
 - A separate 24-tick comparison ran all 157 Ruffle visual SWFs and seven AVM2 fixtures (graphics_gradients, bitmap_timeline, bitmapdata_copychannel, bitmapdata_draw, bitmapdata_fillrect, bitmapdata_setpixels and bitmapdata_draw_rotation). All 160 fixtures that completed had matching frame hashes. Four trapped in both builds. The shader_as_mask case reached unimplemented PixelBender support. The scale_rotation_cache, video/h264 and video/h264_multinalu cases reached unsupported wasm-bindgen calls. These comparisons check preservation of the port's output. They cannot establish full Flash compatibility.
 - The package builder validated RUFL00001 version 01.01. The staged eboot matched the runtime eboot. For a hardware check, install locally, play a representative SWF, switch aspect twice, move the cursor across a stationary background, and compare the active-play windows in `/data/ruffle_ps4.log`.
+
+## 01.02 local MP4 playback, 2026-12-26
+
+A 206 MiB movie converted to SWF exhausted flexible memory while the PS4 executable was loading it under shadPS4. The emulator logged 448 MiB of flexible memory, with about 219 MiB free when the runtime requested another 337 MiB. The Linux benchmark alone missed this failure.
+
+The PS4 movie tab now opens MP4s directly with AvPlayer. Its file callbacks use positional reads of at most 128 KiB per system call. Four NV12 video buffers feed the 1080p output. AudioOut pulls PCM at its own clock. Flash still needs a contiguous SWF, which the host now reads straight into WASM memory.
+
+### Checks
+
+- A single shadPS4 session started 16 local H.264/AAC inputs with 1080-line video at 14 to 60 fps. Each played for at least five seconds and returned to the launcher. A Flash fixture then started successfully. No audio underruns were logged in these short runs.
+- The 430 MB input delivered its first frame in 66 ms. At 6.17 seconds the player had read 1.67 MB. The read counter includes repeated reads and seeks to the MP4 index.
+- Separate runs checked pause, resume, 16:9, automatic return at the end of a 106-second clip, and recovery from an invalid MP4. The emulator used dummy audio and a 4 GiB process group memory cap. These checks cover decoder output and timing. Physical audio quality and firmware compatibility need console testing.
+- `tests/check-native.sh` passed under ASan and UBSan, including padded NV12 strides, full and limited color ranges, viewport scaling, file discovery and resampling across packet boundaries. The ten SWF frame comparisons and both aspect checks in `tests/check-scenes.py` passed. The package validator passed all 28 checks.

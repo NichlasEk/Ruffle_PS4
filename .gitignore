@@ -17,6 +17,7 @@ saves/
 *.bin
 *.wasm
 *.swf
+*.mp4
 
 # Editor / OS
 .vscode/

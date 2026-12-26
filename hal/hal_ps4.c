@@ -18,6 +18,8 @@
 #include <orbis/SystemService.h>
 #include "ruffle_host.h"
 #include "scanout.h"
+#include "av_player.h"
+#include <stdatomic.h>
 
 #define VO_WIDTH   1920
 #define VO_HEIGHT  1080
@@ -49,7 +51,7 @@ _Static_assert(VO_BUFFERS <= 8 && SCANOUT_WIDTH == VO_WIDTH && RUFFLE_GAME_H * 3
 
 /* Dedicated audio thread for libSceAudioOut */
 static int               g_audio_handle = -1;
-static volatile bool     g_audio_running = false;
+static atomic_bool       g_audio_running = false;
 static pthread_t         g_audio_thread;
 static bool              g_audio_started = false;
 
@@ -57,7 +59,7 @@ static void* ps4_audio_thread_fn(void* arg) {
     (void)arg;
     int16_t buf[1024 * 2];
     while (g_audio_running) {
-        ruffle_engine_mix_audio(buf, 1024);
+        if (!movie_audio(buf, 1024)) ruffle_engine_mix_audio(buf, 1024);
         sceAudioOutOutput(g_audio_handle, buf);
     }
     return NULL;
@@ -73,8 +75,11 @@ static void ps4_audio_init(void) {
         g_audio_running = true;
         if (pthread_create(&g_audio_thread, NULL, ps4_audio_thread_fn, NULL) == 0) {
             g_audio_started = true;
+            ruffle_log("[PS4] libSceAudioOut 48kHz Stereo OK (handle=%d)", g_audio_handle);
+        } else {
+            g_audio_running = false;
+            ruffle_log("[PS4] Failed to start audio thread");
         }
-        ruffle_log("[PS4] libSceAudioOut 48kHz Stereo OK (handle=%d)", g_audio_handle);
     }
 }
 
@@ -139,6 +144,7 @@ static void glyph_5x7(char c, uint8_t out[7]) {
         case '/': { static const uint8_t g[7]={0x01,0x02,0x02,0x04,0x08,0x08,0x10}; memcpy(out,g,7); break; }
         case '(': { static const uint8_t g[7]={0x02,0x04,0x08,0x08,0x08,0x04,0x02}; memcpy(out,g,7); break; }
         case ')': { static const uint8_t g[7]={0x08,0x04,0x02,0x02,0x02,0x04,0x08}; memcpy(out,g,7); break; }
+        case '#': { static const uint8_t g[7]={0x0A,0x0A,0x1F,0x0A,0x1F,0x0A,0x0A}; memcpy(out,g,7); break; }
         case '>': { static const uint8_t g[7]={0x10,0x08,0x04,0x02,0x04,0x08,0x10}; memcpy(out,g,7); break; }
         case '!': { static const uint8_t g[7]={0x04,0x04,0x04,0x04,0x04,0x00,0x04}; memcpy(out,g,7); break; }
         case '+': { static const uint8_t g[7]={0x00,0x04,0x04,0x1F,0x04,0x04,0x00}; memcpy(out,g,7); break; }
@@ -241,10 +247,7 @@ void ruffle_plat_shutdown(void) {
     free(g_ui_fb);
 }
 
-void ruffle_plat_present(const uint32_t* bgra_fb, int w, int h) {
-    if (!g_vo_registered || !bgra_fb) return;
-    int cx = (int)(g_cur_x * 2.0f);
-    int cy = (int)(g_cur_y * 2.0f);
+static int acquire_buffer(void) {
     // Wait until the display has advanced past this buffer's previous flip.
     // Fast cursor-only frames can otherwise lap the display.
     if (g_vo_flips >= VO_BUFFERS) {
@@ -254,11 +257,24 @@ void ruffle_plat_present(const uint32_t* bgra_fb, int w, int h) {
             OrbisKernelEvent event;
             OrbisKernelUseconds timeout = 25000;
             int32_t count;
-            if (sceKernelWaitEqueue(g_vo_queue, &event, 1, &count, &timeout) < 0) return;
+            if (sceKernelWaitEqueue(g_vo_queue, &event, 1, &count, &timeout) < 0) return -1;
         }
     }
 
-    int idx = (int)(g_vo_flips % VO_BUFFERS);
+    return (int)(g_vo_flips % VO_BUFFERS);
+}
+
+static void submit_buffer(int idx) {
+    if (sceVideoOutSubmitFlip(g_vo_handle, idx, ORBIS_VIDEO_OUT_FLIP_VSYNC, g_vo_flips) >= 0)
+        g_vo_flips++;
+}
+
+static void present_ui(const uint32_t* bgra_fb, int w, int h, bool cursor) {
+    if (!g_vo_registered || !bgra_fb) return;
+    int cx = (int)(g_cur_x * 2.0f);
+    int cy = (int)(g_cur_y * 2.0f);
+    int idx = acquire_buffer();
+    if (idx < 0) return;
     uint32_t* dst = g_vo_scanout[idx];
 
     if (w == RUFFLE_FB_W && h == RUFFLE_FB_H) {
@@ -282,9 +298,12 @@ void ruffle_plat_present(const uint32_t* bgra_fb, int w, int h) {
     } else {
         return;
     }
-    draw_cursor_arrow(dst, cx, cy);
-    if (sceVideoOutSubmitFlip(g_vo_handle, idx, ORBIS_VIDEO_OUT_FLIP_VSYNC, g_vo_flips) >= 0)
-        g_vo_flips++;
+    if (cursor) draw_cursor_arrow(dst, cx, cy);
+    submit_buffer(idx);
+}
+
+void ruffle_plat_present(const uint32_t* bgra_fb, int w, int h) {
+    present_ui(bgra_fb, w, h, true);
 }
 
 static bool ps4_run_pause_menu(void) {
@@ -479,113 +498,217 @@ bool ruffle_plat_poll_events(void) {
     return true;
 }
 
-typedef struct {
-    char file[256];
-    char label[160];
-} swf_entry_t;
-
-static int cmp_swf(const void* a, const void* b) {
-    return strcmp(((const swf_entry_t*)a)->file, ((const swf_entry_t*)b)->file);
+static uint32_t read_buttons(void) {
+    OrbisPadData pad = {0};
+    if (g_pad_handle < 0 || scePadReadState(g_pad_handle, &pad) != 0 || !pad.connected) return 0;
+    uint32_t buttons = pad.buttons;
+    if (pad.leftStick.y < 78) buttons |= ORBIS_PAD_BUTTON_UP;
+    if (pad.leftStick.y > 178) buttons |= ORBIS_PAD_BUTTON_DOWN;
+    return buttons;
 }
 
-bool ruffle_plat_pick_swf(const char* swf_dir, char* out_path, size_t path_sz) {
-    if (!g_ui_fb) return false;
-    mkdir(swf_dir, 0777);
+static void movie_message(const char *title, const char *label) {
+    fb_fill_rect(g_ui_fb, 0, 0, RUFFLE_FB_W, RUFFLE_FB_H, 0xFF101420u);
+    fb_draw_text(g_ui_fb, 36, 220, title, 3, 0xFFFF8822u);
+    fb_draw_text(g_ui_fb, 36, 260, label, 2, 0xFFFFFFFFu);
+    present_ui(g_ui_fb, RUFFLE_FB_W, RUFFLE_FB_H, false);
+}
 
-    swf_entry_t items[128];
-    int count = 0;
-    DIR* d = opendir(swf_dir);
-    if (d) {
-        struct dirent* de;
-        while ((de = readdir(d)) != NULL && count < 128) {
-            size_t n = strlen(de->d_name);
-            if (n > 4 && strcasecmp(de->d_name + n - 4, ".swf") == 0) {
-                snprintf(items[count].file, sizeof(items[count].file), "%s", de->d_name);
-                size_t j = 0;
-                for (size_t i = 0; i + 4 < n && j + 1 < sizeof(items[count].label); i++) {
-                    char c = de->d_name[i];
-                    items[count].label[j++] = (c == '_' || c == '-') ? ' ' : (char)toupper((unsigned char)c);
-                }
-                items[count].label[j] = '\0';
-                count++;
+static void paused_movie(const VideoFrame *frame, bool wide, uint64_t timestamp) {
+    if (!video_present_nv12(frame, g_ui_fb, RUFFLE_FB_W, RUFFLE_FB_H, wide)) return;
+    const int y = RUFFLE_FB_H - 82;
+    fb_fill_rect(g_ui_fb, 0, y, RUFFLE_FB_W, 82, 0xFF141824u);
+    fb_fill_rect(g_ui_fb, 0, y, RUFFLE_FB_W, 3, 0xFFFF8822u);
+    char line[80];
+    snprintf(line, sizeof(line), "PAUS   %02u:%02u   BILDFORMAT: %s", (unsigned)(timestamp / 60000),
+             (unsigned)(timestamp / 1000 % 60), wide ? "16:9" : "ORIGINAL");
+    fb_draw_text(g_ui_fb, 36, y + 18, line, 2, 0xFFFFE870u);
+    fb_draw_text(g_ui_fb, 36, y + 48, "X: FORTSATT   FYRKANT: BILDFORMAT   O: TILLBAKA", 2, 0xFFFFFFFFu);
+    present_ui(g_ui_fb, RUFFLE_FB_W, RUFFLE_FB_H, false);
+}
+
+static void play_movie(const MediaEntry *entry) {
+    movie_message("LADDAR FILM...", entry->label);
+    double start = ruffle_plat_now_ms();
+    bool failed = !g_audio_started || !movie_open(entry->path);
+    bool paused = false, wide = false;
+    const uint32_t combo = ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3;
+    uint32_t previous = read_buttons(), total = 0, last_count = 0;
+    double window = start, last_frame = start;
+    VideoFrame frame = {0};
+    uint64_t timestamp = 0;
+    while (!failed) {
+        uint32_t current = read_buttons(), pressed = current & ~previous;
+        bool menu = (current & combo) == combo && (previous & combo) != combo;
+        previous = current;
+        if (pressed & ORBIS_PAD_BUTTON_CIRCLE) break;
+
+        if (total && ((pressed & ORBIS_PAD_BUTTON_CROSS) || menu)) {
+            if (movie_pause(!paused)) {
+                paused = !paused;
+                if (paused) paused_movie(&frame, wide, timestamp);
+                last_frame = window = ruffle_plat_now_ms();
+                last_count = total;
             }
         }
-        closedir(d);
-    }
-    if (count > 1) qsort(items, (size_t)count, sizeof(swf_entry_t), cmp_swf);
-    ruffle_log("[LAUNCHER] Found %d SWF file(s) in %s", count, swf_dir);
-
-    int sel = 0, scroll = 0;
-    const int max_vis = 9;
-    uint32_t prev_btn = 0;
-    double last_move = 0.0;
-
-    for (;;) {
-        for (int y = 0; y < RUFFLE_FB_H; y++) {
-            uint32_t r = (uint32_t)(24 + (y * 16) / RUFFLE_FB_H);
-            uint32_t g = (uint32_t)(16 + (y * 12) / RUFFLE_FB_H);
-            uint32_t b = (uint32_t)(34 + (y * 22) / RUFFLE_FB_H);
-            uint32_t col = 0xFF000000u | (r << 16) | (g << 8) | b;
-            uint32_t* row = g_ui_fb + (size_t)y * RUFFLE_FB_W;
-            for (int x = 0; x < RUFFLE_FB_W; x++) row[x] = col;
+        if (pressed & ORBIS_PAD_BUTTON_SQUARE) {
+            wide = !wide;
+            if (paused) paused_movie(&frame, wide, timestamp);
+            ruffle_log("[MP4] Aspect %s", wide ? "16:9" : "original");
+        }
+        if (paused) {
+            ruffle_plat_sleep_ms(16);
+            continue;
         }
 
-        fb_fill_rect(g_ui_fb, 0, 0, RUFFLE_FB_W, 64, 0xFF141824u);
-        fb_fill_rect(g_ui_fb, 0, 64, RUFFLE_FB_W, 3, 0xFFFF8822u);
-        fb_draw_text(g_ui_fb, 36, 20, "RUFFLE FLASH PLAYER - PS4", 3, 0xFFFFFFFFu);
-
-        char sub[128];
-        if (count == 0) {
-            snprintf(sub, sizeof(sub), "INGA .SWF HITTADES I %s", swf_dir);
-            fb_draw_text(g_ui_fb, 36, 120, sub, 2, 0xFFFF8866u);
-            fb_draw_text(g_ui_fb, 36, 160, "LADDA UPP .SWF-FILER VIA FTP TILL /DATA/SWF_GAMES/", 2, 0xFFD0DCE8u);
+        int ready = movie_frame(&frame, &timestamp);
+        double now = ruffle_plat_now_ms();
+        if (ready < 0) {
+            ruffle_log("[MP4] Unsupported frame");
+            failed = true;
+        } else if (ready) {
+            if (!total) {
+                ruffle_log("[MP4] Video %ux%u pitch=%u first frame in %.0f ms", frame.width,
+                           frame.visible_height, frame.pitch, now - start);
+            }
+            last_frame = now;
+            total++;
+            int idx = acquire_buffer();
+            if (idx >= 0) {
+                g_game.valid &= ~(1u << idx);
+                if (!video_present_nv12(&frame, g_vo_scanout[idx], VO_WIDTH, VO_HEIGHT, wide)) {
+                    failed = true;
+                    break;
+                }
+                submit_buffer(idx);
+            }
+            if (now - window >= 5000) {
+                ruffle_log("[MP4] fps=%.2f frames=%u pts=%llu ms",
+                           (total - last_count) * 1000.0 / (now - window), total,
+                           (unsigned long long)timestamp);
+                last_count = total;
+                window = now;
+            }
         } else {
-            snprintf(sub, sizeof(sub), "%d FLASH-SPEL I %s", count, swf_dir);
-            fb_draw_text(g_ui_fb, 36, 78, sub, 2, 0xFF98B8E8u);
+            if (total && !movie_active()) break;
+            if (now - last_frame > 12000.0) {
+                ruffle_log("[MP4] Timed out waiting for video");
+                failed = true;
+                break;
+            }
+            ruffle_plat_sleep_ms(2);
+        }
+    }
+    ruffle_log("[MP4] Video end frames=%u pts=%llu ms", total, (unsigned long long)timestamp);
+    movie_close();
+    if (failed) {
+        movie_message("KUNDE INTE SPELA FILMEN", entry->label);
+        ruffle_plat_sleep_ms(1800);
+    }
+}
+
+static void media_tab(int x, const char *title, size_t count, bool active) {
+    char text[48];
+    snprintf(text, sizeof(text), "%s (%zu)", title, count);
+    if (active) fb_fill_rect(g_ui_fb, x - 12, 72, 218, 29, 0xFF284878u);
+    fb_draw_text(g_ui_fb, x, 80, text, 2, active ? 0xFFFFE870u : 0xFF98B8E8u);
+}
+
+// A movie returns to the picker without restarting the application. Only an
+// actual SWF leaves this function and starts the WASM engine.
+bool ruffle_plat_pick_swf(const char *swf_dir, char *out_path, size_t path_sz) {
+    if (!g_ui_fb) return false;
+    mkdir(swf_dir, 0777);
+    mkdir("/data/videos", 0777);
+    static MediaList lists[2];
+    int selection[2] = {0}, scroll = 0;
+    media_scan(&lists[0], &lists[1], swf_dir, "/data/videos");
+    int tab = !lists[0].count && lists[1].count;
+    uint32_t previous = read_buttons();
+    const int max_vis = 9;
+    double last_move = 0.0;
+    bool redraw = true;
+    ruffle_log("[LAUNCHER] Found %zu SWF and %zu MP4", lists[0].count, lists[1].count);
+
+    for (;;) {
+        int count = (int)lists[tab].count, sel = selection[tab];
+        if (redraw) {
+            for (int y = 0; y < RUFFLE_FB_H; y++) {
+                uint32_t row = (uint32_t)y;
+                uint32_t r = 24 + row * 16 / RUFFLE_FB_H, g = 16 + row * 12 / RUFFLE_FB_H,
+                         b = 34 + row * 22 / RUFFLE_FB_H;
+                fb_fill_rect(g_ui_fb, 0, y, RUFFLE_FB_W, 1, 0xFF000000u | (r << 16) | (g << 8) | b);
+            }
+            fb_fill_rect(g_ui_fb, 0, 0, RUFFLE_FB_W, 64, 0xFF141824u);
+            fb_fill_rect(g_ui_fb, 0, 64, RUFFLE_FB_W, 3, 0xFFFF8822u);
+            fb_draw_text(g_ui_fb, 36, 20, "RUFFLE FLASH PLAYER - PS4", 3, 0xFFFFFFFFu);
+            media_tab(36, "FLASH", lists[0].count, !tab);
+            media_tab(266, "FILMER", lists[1].count, tab);
+            fb_draw_text(g_ui_fb, 540, 80, "L1 / R1: BYT FLIK", 2, 0xFF98B8E8u);
+            if (!count) {
+                fb_draw_text(g_ui_fb, 36, 150, tab ? "INGA FILMER" : "INGA FLASH-FILER", 2, 0xFFFF8866u);
+                fb_draw_text(g_ui_fb, 36, 186,
+                             tab ? "LADDA UPP MP4 TILL /DATA/VIDEOS/" : "LADDA UPP SWF TILL /DATA/SWF_GAMES/",
+                             2, 0xFFD0DCE8u);
+            }
             if (sel < scroll) scroll = sel;
             if (sel >= scroll + max_vis) scroll = sel - max_vis + 1;
-            for (int i = 0; i < max_vis && (scroll + i) < count; i++) {
-                int idx = scroll + i;
-                int ry = 112 + i * 38;
-                bool is_sel = (idx == sel);
-                if (is_sel) {
+            for (int i = 0; i < max_vis && scroll + i < count; i++) {
+                int idx = scroll + i, ry = 116 + i * 38;
+                if (idx == sel) {
                     fb_fill_rect(g_ui_fb, 32, ry - 4, RUFFLE_FB_W - 64, 32, 0xFF284878u);
                     fb_fill_rect(g_ui_fb, 32, ry - 4, 6, 32, 0xFFFF8822u);
                     fb_draw_text(g_ui_fb, 46, ry + 4, ">", 2, 0xFFFF8822u);
                 }
-                fb_draw_text(g_ui_fb, 72, ry + 4, items[idx].label, 2, is_sel ? 0xFFFFE870u : 0xFFE0E8F0u);
+                char title[68];
+                snprintf(title, sizeof(title), "%.67s", lists[tab].entries[idx].label);
+                fb_draw_text(g_ui_fb, 72, ry + 4, title, 2, idx == sel ? 0xFFFFE870u : 0xFFE0E8F0u);
             }
+            if (count) {
+                char index[24];
+                snprintf(index, sizeof(index), "%d / %d", sel + 1, count);
+                fb_draw_text(g_ui_fb, 808, 80, index, 2, 0xFF98B8E8u);
+            }
+            fb_fill_rect(g_ui_fb, 0, RUFFLE_FB_H - 48, RUFFLE_FB_W, 48, 0xFF141824u);
+            fb_draw_text(g_ui_fb, 36, RUFFLE_FB_H - 30,
+                         tab ? "X: SPELA/PAUSA   FYRKANT: BILDFORMAT   O: TILLBAKA"
+                             : "UPP/NER: VALJ   X: STARTA   L3+R3: PAUSMENY",
+                         2, 0xFFD0DCE8u);
+            present_ui(g_ui_fb, RUFFLE_FB_W, RUFFLE_FB_H, false);
+            redraw = false;
         }
-
-        fb_fill_rect(g_ui_fb, 0, RUFFLE_FB_H - 48, RUFFLE_FB_W, 48, 0xFF141824u);
-        fb_draw_text(g_ui_fb, 36, RUFFLE_FB_H - 30, "UPP/NER: VALJ   X: STARTA   L3+R3: PAUSMENY", 2, 0xFFD0DCE8u);
-        ruffle_plat_present(g_ui_fb, RUFFLE_FB_W, RUFFLE_FB_H);
-
-        OrbisPadData pad;
-        memset(&pad, 0, sizeof(pad));
-        if (g_pad_handle >= 0 && scePadReadState(g_pad_handle, &pad) == 0 && pad.connected) {
-            uint32_t cur = pad.buttons;
-            int ly = (int)pad.leftStick.y - 128;
-            if (ly < -50) cur |= ORBIS_PAD_BUTTON_UP;
-            if (ly >  50) cur |= ORBIS_PAD_BUTTON_DOWN;
-            uint32_t pressed = cur & ~prev_btn;
-            double now = ruffle_plat_now_ms();
-            if (count > 0) {
-                if ((pressed & ORBIS_PAD_BUTTON_UP) || ((cur & ORBIS_PAD_BUTTON_UP) && now - last_move > 180.0)) {
-                    sel = (sel - 1 + count) % count; last_move = now;
-                } else if ((pressed & ORBIS_PAD_BUTTON_DOWN) || ((cur & ORBIS_PAD_BUTTON_DOWN) && now - last_move > 180.0)) {
-                    sel = (sel + 1) % count; last_move = now;
-                } else if (pressed & ORBIS_PAD_BUTTON_CROSS) {
-                    fb_fill_rect(g_ui_fb, 0, 0, RUFFLE_FB_W, RUFFLE_FB_H, 0xFF101420u);
-                    fb_draw_text(g_ui_fb, 36, 220, "LADDAR FLASH-SPEL...", 3, 0xFFFF8822u);
-                    fb_draw_text(g_ui_fb, 36, 260, items[sel].label, 2, 0xFFFFFFFFu);
-                    ruffle_plat_present(g_ui_fb, RUFFLE_FB_W, RUFFLE_FB_H);
-                    snprintf(out_path, path_sz, "%s/%s", swf_dir, items[sel].file);
-                    snprintf(g_current_label, sizeof(g_current_label), "%s", items[sel].label);
-                    return true;
-                }
+        uint32_t cur = read_buttons(), pressed = cur & ~previous;
+        previous = cur;
+        double now = ruffle_plat_now_ms();
+        if (pressed &
+            (ORBIS_PAD_BUTTON_L1 | ORBIS_PAD_BUTTON_R1 | ORBIS_PAD_BUTTON_LEFT | ORBIS_PAD_BUTTON_RIGHT)) {
+            tab ^= 1;
+            media_scan(&lists[0], &lists[1], swf_dir, "/data/videos");
+            if (selection[tab] >= (int)lists[tab].count) selection[tab] = 0;
+            scroll = 0;
+            redraw = true;
+            ruffle_log("[LAUNCHER] Tab %s, %zu files", tab ? "MP4" : "SWF", lists[tab].count);
+        } else if (count &&
+                   ((pressed & (ORBIS_PAD_BUTTON_UP | ORBIS_PAD_BUTTON_DOWN)) ||
+                    ((cur & (ORBIS_PAD_BUTTON_UP | ORBIS_PAD_BUTTON_DOWN)) && now - last_move > 180))) {
+            int direction = cur & ORBIS_PAD_BUTTON_UP ? -1 : 1;
+            selection[tab] = (sel + direction + count) % count;
+            last_move = now;
+            redraw = true;
+        } else if (count && (pressed & ORBIS_PAD_BUTTON_CROSS)) {
+            const MediaEntry *entry = &lists[tab].entries[sel];
+            if (tab) {
+                play_movie(entry);
+                previous = read_buttons();
+                redraw = true;
+                ruffle_log("[LAUNCHER] Returned from movie");
+            } else {
+                if (strlen(entry->path) >= path_sz) return false;
+                movie_message("LADDAR FLASH...", entry->label);
+                snprintf(out_path, path_sz, "%s", entry->path);
+                snprintf(g_current_label, sizeof(g_current_label), "%s", entry->label);
+                return true;
             }
-            prev_btn = cur;
         }
         ruffle_plat_sleep_ms(16);
     }

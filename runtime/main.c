@@ -155,24 +155,41 @@ void ruffle_engine_mix_audio(int16_t* out_stereo, uint32_t frames) {
     }
 }
 
-static uint8_t* read_entire_file(const char* path, size_t* out_size) {
+// Ruffle still needs a contiguous SWF. Read directly into its input
+// allocation before ticking the core, while linear memory cannot relocate.
+static int load_swf(const char* path) {
     FILE* f = fopen(path, "rb");
-    if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
-    long sz = ftell(f);
-    if (sz <= 0) { fclose(f); return NULL; }
-    rewind(f);
-    uint8_t* buf = (uint8_t*)malloc((size_t)sz);
-    if (!buf) { fclose(f); return NULL; }
-    size_t n = fread(buf, 1, (size_t)sz, f);
+    if (!f) return -1;
+    int rc = -1;
+    if (fseek(f, 0, SEEK_END) != 0) goto done;
+    long length = ftell(f);
+    if (length <= 0 || length > INT32_MAX - 15 || fseek(f, 0, SEEK_SET) != 0) goto done;
+    u32 size = (u32)length;
+    u32 input = w2c_ruffle__core_ps4_alloc(&g_core, size);
+    if (!input || (uint64_t)input + size > g_core.w2c_memory.size) goto done;
+    uint8_t* dst = g_core.w2c_memory.data + input;
+    u32 pos = 0;
+    while (pos < size) {
+        size_t count = size - pos;
+        if (count > 128 * 1024) count = 128 * 1024;
+        size_t n = fread(dst + pos, 1, count, f);
+        if (!n) break;
+        pos += (u32)n;
+    }
+    if (pos == size) {
+        ruffle_log("[MAIN] Read %u bytes", size);
+        rc = (int32_t)w2c_ruffle__core_ps4_swf_load(&g_core, input, size, RUFFLE_GAME_W, RUFFLE_GAME_H);
+    }
+    w2c_ruffle__core_ps4_free(&g_core, input, size);
+done:
     fclose(f);
-    if (n != (size_t)sz) { free(buf); return NULL; }
-    *out_size = n;
-    return buf;
+    return rc;
 }
 
 int main(int argc, char** argv) {
 #ifdef __PS4__
+    (void)argc;
+    (void)argv;
     ruffle_log_open("/data/ruffle_ps4.log");
 #endif
     ruffle_log("[MAIN] Ruffle_PS4 starting...");
@@ -207,34 +224,16 @@ int main(int argc, char** argv) {
 #endif
 
     ruffle_log("[MAIN] Loading SWF: %s", swf_path);
-    size_t swf_size = 0;
-    uint8_t* swf_bytes = read_entire_file(swf_path, &swf_size);
-    if (!swf_bytes) {
-        ruffle_log("[MAIN] Failed to read %s", swf_path);
-        ruffle_plat_shutdown();
-        return 1;
-    }
-    ruffle_log("[MAIN] Read %zu bytes", swf_size);
-
     wasm_rt_init();
     g_wasi.core = &g_core;
     wasm2c_ruffle__core_instantiate(&g_core, &g_raster, &g_wasi);
     w2c_ruffle__core_0x5Finitialize(&g_core);
 
-    u32 wasm_swf = w2c_ruffle__core_ps4_alloc(&g_core, (u32)swf_size);
-    if (!wasm_swf || (uint64_t)wasm_swf + swf_size > g_core.w2c_memory.size) {
-        ruffle_log("[MAIN] Failed to allocate %zu bytes in WASM memory", swf_size);
-        free(swf_bytes);
-        ruffle_plat_shutdown();
-        return 1;
-    }
-    memcpy(g_core.w2c_memory.data + wasm_swf, swf_bytes, swf_size);
-    free(swf_bytes);
-
-    int32_t rc = (int32_t)w2c_ruffle__core_ps4_swf_load(&g_core, wasm_swf, (u32)swf_size, RUFFLE_GAME_W, RUFFLE_GAME_H);
-    w2c_ruffle__core_ps4_free(&g_core, wasm_swf, (u32)swf_size);
+    int rc = load_swf(swf_path);
     if (rc != 0) {
-        ruffle_log("[MAIN] ps4_swf_load failed with %d", rc);
+        ruffle_log("[MAIN] SWF load failed with %d", rc);
+        wasm2c_ruffle__core_free(&g_core);
+        wasm_rt_free();
         ruffle_plat_shutdown();
         return 1;
     }

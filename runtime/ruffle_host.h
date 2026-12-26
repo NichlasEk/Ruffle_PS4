@@ -9,7 +9,7 @@
 #define RUFFLE_GAME_H 360
 
 void ruffle_log_open(const char* path);
-void ruffle_log(const char* fmt, ...);
+void ruffle_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* Platform HAL (Linux SDL2 / PS4 OpenOrbis) */
 bool ruffle_plat_init(int width, int height);
