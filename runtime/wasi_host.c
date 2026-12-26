@@ -8,6 +8,9 @@
 #include <sched.h>
 #include "wasi_host.h"
 #include "ruffle_host.h"
+#ifdef __PS4__
+#include <orbis/libkernel.h>
+#endif
 
 /* WASI preview1 errno values */
 #define WASI_ESUCCESS 0
@@ -33,6 +36,12 @@ u32 w2c_wasi__snapshot__preview1_clock_time_get(
     (void)precision;
     uint8_t* p = mem_ptr(wasi, out_ptr, 8);
     if (!p) return WASI_EFAULT;
+#ifdef __PS4__
+    if (clock_id == 1) { // WASI CLOCK_MONOTONIC, matching the player loop
+        write_u64(p, sceKernelGetProcessTime() * 1000ULL);
+        return WASI_ESUCCESS;
+    }
+#endif
     struct timespec ts;
     clockid_t cid = (clock_id == 0) ? CLOCK_REALTIME : CLOCK_MONOTONIC;
     if (clock_gettime(cid, &ts) != 0) {

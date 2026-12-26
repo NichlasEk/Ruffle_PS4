@@ -17,6 +17,7 @@
 #include <orbis/AudioOut.h>
 #include <orbis/SystemService.h>
 #include "ruffle_host.h"
+#include "scanout.h"
 
 #define VO_WIDTH   1920
 #define VO_HEIGHT  1080
@@ -41,9 +42,10 @@ static double            g_last_poll_ms = 0.0;
 static char              g_current_label[160] = {0};
 
 static uint32_t*         g_ui_fb = NULL; /* 960x540 BGRA for launcher & pause overlay */
-static const uint32_t*   g_last_game_fb = NULL;
-static int               g_last_game_w = 0;
-static int               g_last_game_h = 0;
+static GameScanout       g_game;
+static bool              g_have_game = false;
+_Static_assert(VO_BUFFERS <= 8 && SCANOUT_WIDTH == VO_WIDTH && RUFFLE_GAME_H * 3 == VO_HEIGHT,
+               "game scanout dimensions");
 
 /* Dedicated audio thread for libSceAudioOut */
 static int               g_audio_handle = -1;
@@ -241,16 +243,26 @@ void ruffle_plat_shutdown(void) {
 
 void ruffle_plat_present(const uint32_t* bgra_fb, int w, int h) {
     if (!g_vo_registered || !bgra_fb) return;
-    if (bgra_fb != g_ui_fb) {
-        g_last_game_fb = bgra_fb;
-        g_last_game_w = w;
-        g_last_game_h = h;
+    int cx = (int)(g_cur_x * 2.0f);
+    int cy = (int)(g_cur_y * 2.0f);
+    // Wait until the display has advanced past this buffer's previous flip.
+    // Fast cursor-only frames can otherwise lap the display.
+    if (g_vo_flips >= VO_BUFFERS) {
+        OrbisVideoOutFlipStatus status;
+        while (sceVideoOutGetFlipStatus(g_vo_handle, &status) == 0 &&
+               status.flipArg <= g_vo_flips - VO_BUFFERS) {
+            OrbisKernelEvent event;
+            OrbisKernelUseconds timeout = 25000;
+            int32_t count;
+            if (sceKernelWaitEqueue(g_vo_queue, &event, 1, &count, &timeout) < 0) return;
+        }
     }
 
     int idx = (int)(g_vo_flips % VO_BUFFERS);
     uint32_t* dst = g_vo_scanout[idx];
 
     if (w == RUFFLE_FB_W && h == RUFFLE_FB_H) {
+        g_game.valid &= ~(1u << idx);
         /* Exact 2x2 upscale (960x540 -> 1920x1080), sequential L1->WC_GARLIC row writes */
         static uint64_t row_buf2[RUFFLE_FB_W];
         for (int sy = 0; sy < RUFFLE_FB_H; sy++) {
@@ -265,41 +277,25 @@ void ruffle_plat_present(const uint32_t* bgra_fb, int w, int h) {
             memcpy(d1, row_buf2, sizeof(row_buf2));
         }
     } else if (w == RUFFLE_GAME_W && h == RUFFLE_GAME_H) {
-        /* Exact 3x3 upscale (640x360 -> 1920x1080), sequential L1->WC_GARLIC row writes */
-        static uint32_t row_buf3[VO_WIDTH];
-        for (int sy = 0; sy < RUFFLE_GAME_H; sy++) {
-            const uint32_t* s = bgra_fb + (size_t)sy * RUFFLE_GAME_W;
-            uint32_t* o = row_buf3;
-            for (int sx = 0; sx < RUFFLE_GAME_W; sx++) {
-                uint32_t c = s[sx];
-                o[0] = c; o[1] = c; o[2] = c;
-                o += 3;
-            }
-            uint32_t* d0 = dst + (size_t)(sy * 3) * VO_WIDTH;
-            memcpy(d0,                row_buf3, sizeof(row_buf3));
-            memcpy(d0 + VO_WIDTH,     row_buf3, sizeof(row_buf3));
-            memcpy(d0 + VO_WIDTH * 2, row_buf3, sizeof(row_buf3));
-        }
+        update_scanout(&g_game, idx, dst, bgra_fb, cx, cy);
+        g_have_game = true;
     } else {
         return;
     }
-
-    int cx = (int)(g_cur_x * 2.0f);
-    int cy = (int)(g_cur_y * 2.0f);
     draw_cursor_arrow(dst, cx, cy);
-
-    sceVideoOutSubmitFlip(g_vo_handle, idx, ORBIS_VIDEO_OUT_FLIP_VSYNC, g_vo_flips);
-    g_vo_flips++;
+    if (sceVideoOutSubmitFlip(g_vo_handle, idx, ORBIS_VIDEO_OUT_FLIP_VSYNC, g_vo_flips) >= 0)
+        g_vo_flips++;
 }
 
 static bool ps4_run_pause_menu(void) {
     if (!g_ui_fb) return true;
-    static const char* items[] = {
+    const char* items[] = {
         "FORTSATT SPEL",
+        NULL,
         "ATERVAND TILL HUVUDMENY",
         "AVSLUTA TILL PS4-MENY",
     };
-    const int count = 3;
+    const int count = sizeof(items) / sizeof(items[0]);
     int sel = 0;
     uint32_t prev_btn = ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3;
     bool released = false;
@@ -307,13 +303,14 @@ static bool ps4_run_pause_menu(void) {
     bool keep_running = true;
 
     for (;;) {
-        if (g_last_game_fb && g_last_game_w > 0 && g_last_game_h > 0) {
+        items[1] = ruffle_engine_widescreen() ? "BILDFORMAT: 16:9" : "BILDFORMAT: ORIGINAL";
+        if (g_have_game) {
             for (int y = 0; y < RUFFLE_FB_H; y++) {
-                int sy = (y * g_last_game_h) / RUFFLE_FB_H;
-                const uint32_t* srow = g_last_game_fb + (size_t)sy * (size_t)g_last_game_w;
+                int sy = (y * RUFFLE_GAME_H) / RUFFLE_FB_H;
+                const uint32_t* srow = g_game.previous + (size_t)sy * (size_t)RUFFLE_GAME_W;
                 uint32_t* drow = g_ui_fb + (size_t)y * RUFFLE_FB_W;
                 for (int x = 0; x < RUFFLE_FB_W; x++) {
-                    int sx = (x * g_last_game_w) / RUFFLE_FB_W;
+                    int sx = (x * RUFFLE_GAME_W) / RUFFLE_FB_W;
                     uint32_t c = srow[sx];
                     uint32_t r = ((c >> 16) & 0xFFu) >> 2;
                     uint32_t g = ((c >>  8) & 0xFFu) >> 2;
@@ -336,7 +333,7 @@ static bool ps4_run_pause_menu(void) {
         }
 
         for (int i = 0; i < count; i++) {
-            int ry = by + 114 + i * 48;
+            int ry = by + 106 + i * 44;
             bool is_sel = (i == sel);
             if (is_sel) {
                 fb_fill_rect(g_ui_fb, bx + 20, ry - 6, bw - 40, 36, 0xFF284878u);
@@ -368,16 +365,17 @@ static bool ps4_run_pause_menu(void) {
                 break;
             } else if (pressed & ORBIS_PAD_BUTTON_CROSS) {
                 if (sel == 0) break;
-                if (sel == 1) {
+                if (sel == 1) ruffle_engine_toggle_widescreen();
+                if (sel == 2) {
                     ps4_audio_shutdown();
                     sceSystemServiceLoadExec("/app0/eboot.bin", NULL);
                     _exit(0);
                 }
-                if (sel == 2) { keep_running = false; break; }
+                if (sel == 3) { keep_running = false; break; }
             }
             prev_btn = cur;
         }
-        usleep(16000);
+        ruffle_plat_sleep_ms(16);
     }
 
     for (int i = 0; i < 30; i++) {
@@ -388,7 +386,13 @@ static bool ps4_run_pause_menu(void) {
             if ((pad.buttons & (ORBIS_PAD_BUTTON_CROSS | ORBIS_PAD_BUTTON_CIRCLE |
                                 ORBIS_PAD_BUTTON_L3 | ORBIS_PAD_BUTTON_R3)) == 0) break;
         }
-        usleep(16000);
+        ruffle_plat_sleep_ms(16);
+    }
+    // Refresh the hit target at the current pointer after a scale change,
+    // and request a game presentation even if the movie is stopped.
+    if (keep_running) {
+        ruffle_engine_mouse_move((double)g_cur_x * RUFFLE_GAME_W / RUFFLE_FB_W,
+                                 (double)g_cur_y * RUFFLE_GAME_H / RUFFLE_FB_H);
     }
     g_last_poll_ms = ruffle_plat_now_ms();
     return keep_running;
@@ -583,16 +587,16 @@ bool ruffle_plat_pick_swf(const char* swf_dir, char* out_path, size_t path_sz) {
             }
             prev_btn = cur;
         }
-        usleep(16000);
+        ruffle_plat_sleep_ms(16);
     }
 }
 
 double ruffle_plat_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+    // OpenOrbis time.h defines CLOCK_MONOTONIC as 1, which Orbis
+    // interprets as virtual CPU time. Use elapsed microseconds instead.
+    return (double)sceKernelGetProcessTime() * 0.001;
 }
 
 void ruffle_plat_sleep_ms(int ms) {
-    if (ms > 0) usleep((useconds_t)ms * 1000);
+    if (ms > 0) sceKernelUsleep((uint32_t)ms * 1000);
 }

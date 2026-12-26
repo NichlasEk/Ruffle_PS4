@@ -13,12 +13,16 @@ file(GLOB RUFFLE_WASM_CHUNKS "${CMAKE_SOURCE_DIR}/generated/ruffle_core*.c")
 
 set(RUFFLE_SRCS
     runtime/main.c
+    runtime/raster.c
     runtime/wasi_host.c
     runtime/wasm_rt/wasm-rt-impl.c
     runtime/wasm_rt/wasm-rt-mem-impl.c
     runtime/wasm_rt/wasm-rt-exceptions-impl.c
     ${RUFFLE_WASM_CHUNKS}
 )
+
+# Match WASM f32 rounding at texture and gradient boundaries.
+set_source_files_properties(runtime/raster.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-math-errno")
 
 if(RUFFLE_TARGET_PS4)
     list(APPEND RUFFLE_SRCS hal/hal_ps4.c)

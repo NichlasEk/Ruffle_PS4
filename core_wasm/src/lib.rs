@@ -1,3 +1,4 @@
+mod frame_cache;
 mod sw_audio;
 mod sw_render;
 
@@ -6,7 +7,7 @@ use ruffle_core::backend::audio::AudioMixerProxy;
 use ruffle_core::config::Letterbox;
 use ruffle_core::events::{KeyDescriptor, LogicalKey, MouseButton, PhysicalKey, PlayerEvent};
 use ruffle_core::tag_utils::SwfMovieData;
-use ruffle_core::{Player, PlayerBuilder};
+use ruffle_core::{Player, PlayerBuilder, StageScaleMode};
 use std::alloc::{Layout, alloc, dealloc};
 use std::sync::{Arc, Mutex};
 use sw_audio::Ps4AudioBackend;
@@ -18,7 +19,7 @@ struct EngineState {
     audio_proxy: AudioMixerProxy,
     width: u32,
     height: u32,
-    fb_copy: Vec<u32>,
+    original_scale: Option<StageScaleMode>,
     last_avm_us: u32,
     last_ren_us: u32,
 }
@@ -67,7 +68,6 @@ pub extern "C" fn ps4_swf_load(data_ptr: *const u8, data_len: usize, width: u32,
         .with_viewport_dimensions(width, height, 1.0)
         .build();
 
-    let fb_copy = vec![0xFF000000u32; (width as usize) * (height as usize)];
     let mut guard = ENGINE.lock().unwrap();
     *guard = Some(EngineState {
         player,
@@ -75,7 +75,7 @@ pub extern "C" fn ps4_swf_load(data_ptr: *const u8, data_len: usize, width: u32,
         audio_proxy,
         width,
         height,
-        fb_copy,
+        original_scale: None,
         last_avm_us: 0,
         last_ren_us: 0,
     });
@@ -101,12 +101,6 @@ pub extern "C" fn ps4_swf_tick(dt_ms: f64) -> u32 {
             eng.last_ren_us = 0;
         }
     }
-    if rendered != 0 {
-        let fb = eng.fb.lock().unwrap();
-        if eng.fb_copy.len() == fb.len() {
-            eng.fb_copy.copy_from_slice(&fb);
-        }
-    }
     rendered
 }
 
@@ -124,8 +118,33 @@ pub extern "C" fn ps4_swf_last_ren_us() -> u32 {
 pub extern "C" fn ps4_swf_get_fb() -> *const u32 {
     let guard = ENGINE.lock().unwrap();
     match guard.as_ref() {
-        Some(eng) => eng.fb_copy.as_ptr(),
+        Some(eng) => {
+            // The host borrows this slice only until the next call into WASM.
+            let fb = eng.fb.lock().unwrap();
+            if fb.len() == eng.width as usize * eng.height as usize {
+                fb.as_ptr()
+            } else {
+                std::ptr::null()
+            }
+        }
         None => std::ptr::null(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ps4_swf_set_widescreen(enabled: u32) {
+    let mut guard = ENGINE.lock().unwrap();
+    let Some(eng) = guard.as_mut() else { return };
+    let mut player = eng.player.lock().unwrap();
+    if enabled != 0 {
+        if eng.original_scale.is_none() {
+            eng.original_scale = Some(player.scale_mode());
+            player.set_forced_scale_mode(true);
+            player.set_scale_mode(StageScaleMode::ExactFit);
+        }
+    } else if let Some(scale) = eng.original_scale.take() {
+        player.set_forced_scale_mode(false);
+        player.set_scale_mode(scale);
     }
 }
 

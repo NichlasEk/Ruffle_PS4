@@ -1,9 +1,10 @@
+use crate::frame_cache::{Frame, FrameCache};
 use ruffle_render::backend::{
     BitmapCacheEntry, Context3D, Context3DProfile, PixelBenderOutput, PixelBenderTarget,
     RenderBackend, ShapeHandle, ShapeHandleImpl, ViewportDimensions,
 };
 use ruffle_render::bitmap::{
-    Bitmap, BitmapFormat, BitmapHandle, BitmapHandleImpl, BitmapSource, PixelRegion, RgbaBufRead,
+    Bitmap, BitmapHandle, BitmapHandleImpl, BitmapSource, PixelRegion, RgbaBufRead,
     SyncHandle,
 };
 use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
@@ -20,6 +21,105 @@ use std::borrow::Cow;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use swf::{BlendMode, Color, ColorTransform, GradientSpread};
+
+// These imports are synchronous native loops over already clipped scanlines.
+// Only normal, unmasked spans take this path. The host checks both ranges.
+#[link(wasm_import_module = "raster")]
+unsafe extern "C" {
+    fn solid(dst: *mut u32, count: usize, argb: u32);
+    fn bitmap(dst: *mut u32, count: usize, rgba: *const u8, width: u32, height: u32,
+              repeat: u32, tint: *const i16, u: f32, v: f32, du: f32, dv: f32);
+    fn gradient(dst: *mut u32, count: usize, table: *const u32, radial: u32,
+                u: f32, v: f32, du: f32, dv: f32);
+}
+
+enum Sampler<'a> {
+    Bitmap { src: &'a [u8], width: u32, height: u32, repeat: bool, ct: &'a ColorTransform },
+    LinearOpaque(&'a [u32; 256]), // u is already scaled to 0..255
+    Gradient { lut: &'a [u32; 256], kind: GradientType, spread: GradientSpread, focal: f32 },
+}
+
+impl Sampler<'_> {
+    #[inline]
+    fn sample(&self, u: f32, v: f32) -> (u8, u8, u8, u8) {
+        let c = match *self {
+            Self::Bitmap { src, width, height, repeat, ct } => {
+                let coord = |t: f32, n: u32| {
+                    let t = if repeat { t - t.floor() } else { t };
+                    ((t * n as f32) as u32).min(n - 1) as usize
+                };
+                let i = (coord(v, height) * width as usize + coord(u, width)) * 4;
+                let [r, g, b, a] = src[i..i+4].try_into().unwrap();
+                return if *ct == ColorTransform::IDENTITY {
+                    (r, g, b, a)
+                } else {
+                    apply_color_transform(r, g, b, a, ct)
+                };
+            }
+            Self::LinearOpaque(lut) => lut[(u as usize).min(255)],
+            Self::Gradient { lut, kind, spread, focal } => {
+                let t = match kind {
+                    GradientType::Linear => u,
+                    GradientType::Radial | GradientType::Focal => {
+                        let dx = u * 2.0 - 1.0 - focal;
+                        let dy = v * 2.0 - 1.0;
+                        (dx * dx + dy * dy).sqrt()
+                    }
+                };
+                let t = match spread {
+                    GradientSpread::Pad => t.clamp(0.0, 1.0),
+                    GradientSpread::Repeat => t.rem_euclid(1.0),
+                    GradientSpread::Reflect => {
+                        let r = t.rem_euclid(2.0);
+                        if r > 1.0 { 2.0 - r } else { r }
+                    }
+                };
+                lut[((t * 255.0) as usize).min(255)]
+            }
+        };
+        ((c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8)
+    }
+
+    fn draw(&self, dst: &mut [u32], mut u: f32, mut v: f32, du: f32, dv: f32) {
+        let len = dst.len();
+        let out = dst.as_mut_ptr();
+        // SAFETY: the source and destination slices stay borrowed throughout
+        // each call. No host function re-enters the player or grows memory.
+        unsafe {
+            match *self {
+                Self::Bitmap { src, width, height, repeat, ct } => {
+                    let channels;
+                    let tint = if *ct == ColorTransform::IDENTITY {
+                        std::ptr::null()
+                    } else {
+                        channels = [
+                            ct.r_multiply.get(), ct.g_multiply.get(), ct.b_multiply.get(), ct.a_multiply.get(),
+                            ct.r_add, ct.g_add, ct.b_add, ct.a_add,
+                        ];
+                        channels.as_ptr()
+                    };
+                    bitmap(out, len, src.as_ptr(), width, height, repeat as u32, tint, u, v, du, dv);
+                    return;
+                }
+                Self::LinearOpaque(lut) => {
+                    gradient(out, len, lut.as_ptr(), 0, u, v, du, dv);
+                    return;
+                }
+                Self::Gradient { lut, kind: GradientType::Radial, spread: GradientSpread::Pad, .. } => {
+                    gradient(out, len, lut.as_ptr(), 1, u, v, du, dv);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        for pixel in dst {
+            let (r, g, b, a) = self.sample(u, v);
+            *pixel = blend_pixel(*pixel, r, g, b, a, BlendMode::Normal);
+            u += du;
+            v += dv;
+        }
+    }
+}
 
 #[derive(Debug)]
 struct SwBitmap {
@@ -54,49 +154,6 @@ fn as_sw_shape(handle: &ShapeHandle) -> Option<&SwShape> {
     (handle.0.as_ref() as &dyn Any).downcast_ref::<SwShape>()
 }
 
-fn bitmap_to_rgba(bitmap: Bitmap<'_>) -> (u32, u32, Vec<u8>) {
-    let w = bitmap.width();
-    let h = bitmap.height();
-    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
-    match bitmap.format() {
-        BitmapFormat::Rgba => {
-            let src = bitmap.data();
-            let n = out.len().min(src.len());
-            out[..n].copy_from_slice(&src[..n]);
-        }
-        BitmapFormat::Rgb => {
-            let src = bitmap.data();
-            for i in 0..(w as usize * h as usize) {
-                if i * 3 + 2 < src.len() {
-                    out[i * 4] = src[i * 3];
-                    out[i * 4 + 1] = src[i * 3 + 1];
-                    out[i * 4 + 2] = src[i * 3 + 2];
-                    out[i * 4 + 3] = 255;
-                }
-            }
-        }
-        _ => {
-            let rgba = bitmap.to_rgba();
-            let src = rgba.data();
-            let n = out.len().min(src.len());
-            out[..n].copy_from_slice(&src[..n]);
-        }
-    }
-    (w, h, out)
-}
-
-#[inline]
-fn is_identity_ct(ct: &ColorTransform) -> bool {
-    ct.r_multiply.to_f32() == 1.0
-        && ct.g_multiply.to_f32() == 1.0
-        && ct.b_multiply.to_f32() == 1.0
-        && ct.a_multiply.to_f32() == 1.0
-        && ct.r_add == 0
-        && ct.g_add == 0
-        && ct.b_add == 0
-        && ct.a_add == 0
-}
-
 #[inline]
 fn apply_color_transform(r: u8, g: u8, b: u8, a: u8, ct: &ColorTransform) -> (u8, u8, u8, u8) {
     let rf = (r as f32 * ct.r_multiply.to_f32() + ct.r_add as f32).clamp(0.0, 255.0) as u8;
@@ -104,6 +161,43 @@ fn apply_color_transform(r: u8, g: u8, b: u8, a: u8, ct: &ColorTransform) -> (u8
     let bf = (b as f32 * ct.b_multiply.to_f32() + ct.b_add as f32).clamp(0.0, 255.0) as u8;
     let af = (a as f32 * ct.a_multiply.to_f32() + ct.a_add as f32).clamp(0.0, 255.0) as u8;
     (rf, gf, bf, af)
+}
+
+// Keep a small, bounded set of tables shared by repeated instances. Only the
+// stops and color transform affect the table, not the gradient matrix or spread.
+struct GradientEntry {
+    stops: Vec<swf::GradientRecord>,
+    color: ColorTransform,
+    table: [u32; 256],
+    opaque: bool,
+}
+
+#[derive(Default)]
+struct GradientCache {
+    entries: Vec<GradientEntry>,
+    next: usize,
+}
+
+impl GradientCache {
+    fn lookup(&mut self, grad: &Gradient, ct: &ColorTransform) -> (&[u32; 256], bool) {
+        const LIMIT: usize = 16;
+        let slot = self.entries.iter()
+            .position(|entry| entry.color == *ct && entry.stops == grad.records)
+            .unwrap_or_else(|| {
+                let (table, opaque) = build_gradient_lut(grad, ct);
+                let entry = GradientEntry { stops: grad.records.clone(), color: *ct, table, opaque };
+                let slot = self.next;
+                if self.entries.len() < LIMIT {
+                    self.entries.push(entry);
+                } else {
+                    self.entries[slot] = entry;
+                }
+                self.next = (slot + 1) % LIMIT;
+                slot
+            });
+        let entry = &self.entries[slot];
+        (&entry.table, entry.opaque)
+    }
 }
 
 /// Pre-bake a 256-entry ARGB8888 LUT with ColorTransform applied.
@@ -114,7 +208,7 @@ fn build_gradient_lut(grad: &Gradient, ct: &ColorTransform) -> ([u32; 256], bool
     if recs.is_empty() {
         return (lut, true);
     }
-    let id_ct = is_identity_ct(ct);
+    let id_ct = *ct == ColorTransform::IDENTITY;
     let mut all_opaque = true;
     let mut seg = 0usize;
     let last = recs.len() - 1;
@@ -217,58 +311,6 @@ fn blend_pixel(dst: u32, sr: u8, sg: u8, sb: u8, sa: u8, mode: BlendMode) -> u32
     0xFF000000 | (or << 16) | (og << 8) | ob
 }
 
-fn sample_gradient(grad: &Gradient, u: f32, v: f32) -> (u8, u8, u8, u8) {
-    let mut t = match grad.gradient_type {
-        GradientType::Linear => u,
-        GradientType::Radial => {
-            let dx = u * 2.0 - 1.0;
-            let dy = v * 2.0 - 1.0;
-            (dx * dx + dy * dy).sqrt()
-        }
-        GradientType::Focal => {
-            let f = grad.focal_point.to_f32().clamp(-0.98, 0.98);
-            let dx = u * 2.0 - 1.0 - f;
-            let dy = v * 2.0 - 1.0;
-            (dx * dx + dy * dy).sqrt()
-        }
-    };
-    t = match grad.repeat_mode {
-        GradientSpread::Pad => t.clamp(0.0, 1.0),
-        GradientSpread::Repeat => t.rem_euclid(1.0),
-        GradientSpread::Reflect => {
-            let r = t.rem_euclid(2.0);
-            if r > 1.0 { 2.0 - r } else { r }
-        }
-    };
-    let recs = &grad.records;
-    if recs.is_empty() {
-        return (255, 255, 255, 255);
-    }
-    let ratio = t * 255.0;
-    if ratio <= recs[0].ratio as f32 {
-        let c = recs[0].color;
-        return (c.r, c.g, c.b, c.a);
-    }
-    for w in recs.windows(2) {
-        let r0 = w[0].ratio as f32;
-        let r1 = w[1].ratio as f32;
-        if ratio <= r1 {
-            let frac = if r1 > r0 { (ratio - r0) / (r1 - r0) } else { 0.0 };
-            let c0 = w[0].color;
-            let c1 = w[1].color;
-            let lerp = |a: u8, b: u8| -> u8 { (a as f32 + (b as f32 - a as f32) * frac) as u8 };
-            return (
-                lerp(c0.r, c1.r),
-                lerp(c0.g, c1.g),
-                lerp(c0.b, c1.b),
-                lerp(c0.a, c1.a),
-            );
-        }
-    }
-    let c = recs[recs.len() - 1].color;
-    (c.r, c.g, c.b, c.a)
-}
-
 #[inline]
 fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
     (cx - ax) * (by - ay) - (cy - ay) * (bx - ax)
@@ -287,6 +329,8 @@ pub struct SwRenderBackend {
     fb: Arc<Mutex<Vec<u32>>>,
     stencil: Vec<u8>,
     stencil_dirty: bool,
+    cache: FrameCache,
+    gradients: GradientCache,
     mask_depth: u8,
     mask_state: MaskState,
     blend_mode: BlendMode,
@@ -307,6 +351,8 @@ impl SwRenderBackend {
             fb: fb.clone(),
             stencil: vec![0u8; (width as usize) * (height as usize)],
             stencil_dirty: false,
+            cache: FrameCache::default(),
+            gradients: GradientCache::default(),
             mask_depth: 0,
             mask_state: MaskState::Inactive,
             blend_mode: BlendMode::Normal,
@@ -365,7 +411,7 @@ impl SwRenderBackend {
         mask_depth: u8,
         blend_mode: BlendMode,
     ) {
-        if rgba.3 == 0 && matches!(mask_state, MaskState::Inactive | MaskState::Active) {
+        if rgba.3 == 0 {
             return;
         }
         let mut area = edge_fn(p0.0, p0.1, p1.0, p1.1, p2.0, p2.1);
@@ -403,25 +449,8 @@ impl SwRenderBackend {
         let mut w2_row = edge_fn(p0.0, p0.1, p1.0, p1.1, px0, py0) * inv_area;
 
         let span_max = (maxx - minx) as f32;
-        let fast_opaque = mask_state == MaskState::Inactive
-            && matches!(blend_mode, BlendMode::Normal)
-            && rgba.3 == 255;
-        let fast_alpha = mask_state == MaskState::Inactive
-            && matches!(blend_mode, BlendMode::Normal)
-            && rgba.3 > 0
-            && rgba.3 < 255;
-        let packed_opaque = 0xFF000000u32
-            | ((rgba.0 as u32) << 16)
-            | ((rgba.1 as u32) << 8)
-            | (rgba.2 as u32);
-        let sr = rgba.0 as u32;
-        let sg = rgba.1 as u32;
-        let sb = rgba.2 as u32;
-        let sa = rgba.3 as u32;
-        let inv_a = 255u32 - sa;
-        let sr_a = sr * sa;
-        let sg_a = sg * sa;
-        let sb_a = sb * sa;
+        let normal = mask_state == MaskState::Inactive && matches!(blend_mode, BlendMode::Normal);
+        let argb = u32::from_be_bytes([rgba.3, rgba.0, rgba.1, rgba.2]);
 
         for y in miny..=maxy {
             let mut fx0 = 0.0f32;
@@ -450,19 +479,12 @@ impl SwRenderBackend {
                     let row_base = (y as usize) * (fw as usize);
                     let s0 = row_base + xl as usize;
                     let s1 = row_base + xr as usize;
-                    if fast_opaque {
-                        fb[s0..=s1].fill(packed_opaque);
-                    } else if fast_alpha {
-                        for px in &mut fb[s0..=s1] {
-                            let d = *px;
-                            let dr = (d >> 16) & 0xFF;
-                            let dg = (d >> 8) & 0xFF;
-                            let db = d & 0xFF;
-                            let or = (sr_a + dr * inv_a) >> 8;
-                            let og = (sg_a + dg * inv_a) >> 8;
-                            let ob = (sb_a + db * inv_a) >> 8;
-                            *px = 0xFF000000 | (or << 16) | (og << 8) | ob;
-                        }
+                    if normal && s1 - s0 >= 15 {
+                        let span = &mut fb[s0..=s1];
+                        // SAFETY: the clipped span is exclusively borrowed for the call.
+                        unsafe { solid(span.as_mut_ptr(), span.len(), argb) };
+                    } else if normal && rgba.3 == 255 {
+                        fb[s0..=s1].fill(argb);
                     } else {
                         for x in xl..=xr {
                             Self::write_pixel(
@@ -488,7 +510,7 @@ impl SwRenderBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn raster_tri_uv<F>(
+    fn raster_tri_uv(
         fb: &mut [u32],
         stencil: &mut [u8],
         fw: i32,
@@ -499,10 +521,8 @@ impl SwRenderBackend {
         mask_state: MaskState,
         mask_depth: u8,
         blend_mode: BlendMode,
-        mut sample: F,
-    ) where
-        F: FnMut(f32, f32) -> (u8, u8, u8, u8),
-    {
+        sampler: &Sampler<'_>,
+    ) {
         let mut area = edge_fn(v0.0, v0.1, v1.0, v1.1, v2.0, v2.1);
         if area.abs() < 0.001 {
             return;
@@ -576,31 +596,10 @@ impl SwRenderBackend {
                     if mask_state == MaskState::Inactive && matches!(blend_mode, BlendMode::Normal) {
                         let s0 = row_base + xl as usize;
                         let s1 = row_base + xr as usize;
-                        for px in &mut fb[s0..=s1] {
-                            let (sr, sg, sb, sa) = sample(u, v);
-                            if sa == 255 {
-                                *px = 0xFF000000
-                                    | ((sr as u32) << 16)
-                                    | ((sg as u32) << 8)
-                                    | (sb as u32);
-                            } else if sa > 0 {
-                                let d = *px;
-                                let dr = (d >> 16) & 0xFF;
-                                let dg = (d >> 8) & 0xFF;
-                                let db = d & 0xFF;
-                                let sa32 = sa as u32;
-                                let ia = 255 - sa32;
-                                let or = ((sr as u32) * sa32 + dr * ia) >> 8;
-                                let og = ((sg as u32) * sa32 + dg * ia) >> 8;
-                                let ob = ((sb as u32) * sa32 + db * ia) >> 8;
-                                *px = 0xFF000000 | (or << 16) | (og << 8) | ob;
-                            }
-                            u += du_dx;
-                            v += dv_dx;
-                        }
+                        sampler.draw(&mut fb[s0..=s1], u, v, du_dx, dv_dx);
                     } else {
                         for x in xl..=xr {
-                            let (sr, sg, sb, sa) = sample(u, v);
+                            let (sr, sg, sb, sa) = sampler.sample(u, v);
                             Self::write_pixel(
                                 fb,
                                 stencil,
@@ -681,13 +680,9 @@ impl CommandHandler for SwRenderBackend {
         let ct = transform.color_transform;
         let mut fb = self.fb.lock().unwrap();
 
-        let sample_bm = |u: f32, v: f32| -> (u8, u8, u8, u8) {
-            let tx = ((u * bw as f32) as i32).clamp(0, bw as i32 - 1) as usize;
-            let ty = ((v * bh as f32) as i32).clamp(0, bh as i32 - 1) as usize;
-            let i = (ty * bw as usize + tx) * 4;
-            apply_color_transform(src[i], src[i + 1], src[i + 2], src[i + 3], &ct)
+        let sampler = Sampler::Bitmap {
+            src, width: bw, height: bh, repeat: false, ct: &ct,
         };
-
         Self::raster_tri_uv(
             &mut fb,
             &mut self.stencil,
@@ -699,7 +694,7 @@ impl CommandHandler for SwRenderBackend {
             self.mask_state,
             self.mask_depth,
             self.blend_mode,
-            sample_bm,
+            &sampler,
         );
         Self::raster_tri_uv(
             &mut fb,
@@ -712,7 +707,7 @@ impl CommandHandler for SwRenderBackend {
             self.mask_state,
             self.mask_depth,
             self.blend_mode,
-            sample_bm,
+            &sampler,
         );
     }
 
@@ -756,7 +751,11 @@ impl CommandHandler for SwRenderBackend {
                         let i1 = tri[1] as usize;
                         let i2 = tri[2] as usize;
                         let a = &verts[i0];
-                        let rgba = apply_color_transform(a.color.r, a.color.g, a.color.b, a.color.a, ct);
+                        let rgba = if *ct == ColorTransform::IDENTITY {
+                            (a.color.r, a.color.g, a.color.b, a.color.a)
+                        } else {
+                            apply_color_transform(a.color.r, a.color.g, a.color.b, a.color.a, ct)
+                        };
                         Self::raster_tri_solid(
                             &mut fb,
                             &mut self.stencil,
@@ -774,14 +773,27 @@ impl CommandHandler for SwRenderBackend {
                 }
                 DrawType::Gradient { matrix: gm, gradient } => {
                     let grad = &sh.mesh.gradients[*gradient];
-                    let (lut, all_opaque) = build_gradient_lut(grad, ct);
+                    let (lut, all_opaque) = self.gradients.lookup(grad, ct);
                     let gtype = grad.gradient_type;
                     let rmode = grad.repeat_mode;
-                    let focal = grad.focal_point.to_f32().clamp(-0.98, 0.98);
-                    let fast_lin_pad = matches!(gtype, GradientType::Linear)
+                    let fast = all_opaque && matches!(gtype, GradientType::Linear)
                         && matches!(rmode, GradientSpread::Pad)
                         && self.mask_state == MaskState::Inactive
                         && matches!(self.blend_mode, BlendMode::Normal);
+                    let sampler = if fast {
+                        Sampler::LinearOpaque(lut)
+                    } else {
+                        Sampler::Gradient {
+                            lut, kind: gtype, spread: rmode,
+                            focal: if matches!(gtype, GradientType::Focal) {
+                                grad.focal_point.to_f32().clamp(-0.98, 0.98)
+                            } else { 0.0 },
+                        }
+                    };
+                    let vertex = |p: (f32, f32), uv: (f32, f32)| {
+                        if fast { (p.0, p.1, uv.0 * 255.0, 0.0) }
+                        else { (p.0, p.1, uv.0, uv.1) }
+                    };
                     for tri in idxs.chunks_exact(3) {
                         let i0 = tri[0] as usize;
                         let i1 = tri[1] as usize;
@@ -795,69 +807,11 @@ impl CommandHandler for SwRenderBackend {
                         let uv0 = Self::uv_from_mat(gm, a.x, a.y);
                         let uv1 = Self::uv_from_mat(gm, b.x, b.y);
                         let uv2 = Self::uv_from_mat(gm, c.x, c.y);
-                        if fast_lin_pad && all_opaque {
-                            Self::raster_tri_uv(
-                                &mut fb,
-                                &mut self.stencil,
-                                fw,
-                                fh,
-                                (p0.0, p0.1, uv0.0 * 255.0, 0.0),
-                                (p1.0, p1.1, uv1.0 * 255.0, 0.0),
-                                (p2.0, p2.1, uv2.0 * 255.0, 0.0),
-                                self.mask_state,
-                                self.mask_depth,
-                                self.blend_mode,
-                                |u255, _v| {
-                                    let idx = (u255 as i32).clamp(0, 255) as usize;
-                                    let c = lut[idx];
-                                    (((c >> 16) & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, (c & 0xFF) as u8, 255)
-                                },
-                            );
-                        } else {
-                            Self::raster_tri_uv(
-                                &mut fb,
-                                &mut self.stencil,
-                                fw,
-                                fh,
-                                (p0.0, p0.1, uv0.0, uv0.1),
-                                (p1.0, p1.1, uv1.0, uv1.1),
-                                (p2.0, p2.1, uv2.0, uv2.1),
-                                self.mask_state,
-                                self.mask_depth,
-                                self.blend_mode,
-                                |u, v| {
-                                    let mut t = match gtype {
-                                        GradientType::Linear => u,
-                                        GradientType::Radial => {
-                                            let dx = u * 2.0 - 1.0;
-                                            let dy = v * 2.0 - 1.0;
-                                            (dx * dx + dy * dy).sqrt()
-                                        }
-                                        GradientType::Focal => {
-                                            let dx = u * 2.0 - 1.0 - focal;
-                                            let dy = v * 2.0 - 1.0;
-                                            (dx * dx + dy * dy).sqrt()
-                                        }
-                                    };
-                                    t = match rmode {
-                                        GradientSpread::Pad => t.clamp(0.0, 1.0),
-                                        GradientSpread::Repeat => t.rem_euclid(1.0),
-                                        GradientSpread::Reflect => {
-                                            let r = t.rem_euclid(2.0);
-                                            if r > 1.0 { 2.0 - r } else { r }
-                                        }
-                                    };
-                                    let idx = ((t * 255.0) as i32).clamp(0, 255) as usize;
-                                    let c = lut[idx];
-                                    (
-                                        ((c >> 16) & 0xFF) as u8,
-                                        ((c >> 8) & 0xFF) as u8,
-                                        (c & 0xFF) as u8,
-                                        ((c >> 24) & 0xFF) as u8,
-                                    )
-                                },
-                            );
-                        }
+                        Self::raster_tri_uv(
+                            &mut fb, &mut self.stencil, fw, fh,
+                            vertex(p0, uv0), vertex(p1, uv1), vertex(p2, uv2),
+                            self.mask_state, self.mask_depth, self.blend_mode, &sampler,
+                        );
                     }
                 }
                 DrawType::Bitmap(bm_draw) => {
@@ -875,8 +829,9 @@ impl CommandHandler for SwRenderBackend {
                     let rgba_guard = bm.rgba.lock().unwrap();
                     let src = rgba_guard.as_slice();
                     let gm = &bm_draw.matrix;
-                    let repeating = bm_draw.is_repeating;
-                    let id_ct = is_identity_ct(ct);
+                    let sampler = Sampler::Bitmap {
+                        src, width: bw, height: bh, repeat: bm_draw.is_repeating, ct,
+                    };
                     for tri in idxs.chunks_exact(3) {
                         let i0 = tri[0] as usize;
                         let i1 = tri[1] as usize;
@@ -901,18 +856,7 @@ impl CommandHandler for SwRenderBackend {
                             self.mask_state,
                             self.mask_depth,
                             self.blend_mode,
-                            |u, v| {
-                                let uu = if repeating { u.rem_euclid(1.0) } else { u.clamp(0.0, 1.0) };
-                                let vv = if repeating { v.rem_euclid(1.0) } else { v.clamp(0.0, 1.0) };
-                                let tx = ((uu * bw as f32) as i32).clamp(0, bw as i32 - 1) as usize;
-                                let ty = ((vv * bh as f32) as i32).clamp(0, bh as i32 - 1) as usize;
-                                let i = (ty * bw as usize + tx) * 4;
-                                if id_ct {
-                                    (src[i], src[i + 1], src[i + 2], src[i + 3])
-                                } else {
-                                    apply_color_transform(src[i], src[i + 1], src[i + 2], src[i + 3], ct)
-                                }
-                            },
+                            &sampler,
                         );
                     }
                 }
@@ -994,6 +938,7 @@ impl RenderBackend for SwRenderBackend {
     }
 
     fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
+        self.cache.invalidate();
         self.dims = dimensions;
         let n = (dimensions.width as usize) * (dimensions.height as usize);
         let mut fb = self.fb.lock().unwrap();
@@ -1036,13 +981,19 @@ impl RenderBackend for SwRenderBackend {
     fn submit_frame(
         &mut self,
         clear: Color,
-        commands: CommandList,
+        mut commands: CommandList,
         _cache_entries: Vec<BitmapCacheEntry>,
     ) {
         let col = 0xFF000000u32 | ((clear.r as u32) << 16) | ((clear.g as u32) << 8) | (clear.b as u32);
-        {
-            let mut fb = self.fb.lock().unwrap();
-            fb.fill(col);
+        let frame = self.cache.prepare(col, &mut commands);
+        match frame {
+            Frame::Unchanged => return,
+            Frame::Restore => self.cache.restore(&mut self.fb.lock().unwrap()),
+            _ => {
+                let mut fb = self.fb.lock().unwrap();
+                // SAFETY: the framebuffer is exclusively locked for this synchronous fill.
+                unsafe { solid(fb.as_mut_ptr(), fb.len(), col) };
+            }
         }
         if self.stencil_dirty {
             self.stencil.fill(0);
@@ -1051,6 +1002,10 @@ impl RenderBackend for SwRenderBackend {
         self.mask_depth = 0;
         self.mask_state = MaskState::Inactive;
         self.blend_mode = BlendMode::Normal;
+        if let Frame::Capture(background) = frame {
+            background.execute(self);
+            self.cache.capture(&self.fb.lock().unwrap());
+        }
         commands.execute(self);
     }
 
@@ -1069,11 +1024,10 @@ impl RenderBackend for SwRenderBackend {
     }
 
     fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, Error> {
-        let (width, height, rgba) = bitmap_to_rgba(bitmap);
         Ok(BitmapHandle(Arc::new(SwBitmap {
-            width,
-            height,
-            rgba: Mutex::new(rgba),
+            width: bitmap.width(),
+            height: bitmap.height(),
+            rgba: Mutex::new(bitmap.to_rgba().into_buf().into_owned()),
         })))
     }
 
@@ -1084,23 +1038,18 @@ impl RenderBackend for SwRenderBackend {
         region: PixelRegion,
     ) -> Result<(), Error> {
         if let Some(bm) = as_sw_bitmap(handle) {
-            let (sw, sh, src) = bitmap_to_rgba(bitmap);
+            self.cache.invalidate();
+            let bitmap = bitmap.to_rgba();
+            let src = bitmap.data();
+            let stride = bitmap.width() as usize * 4;
             let mut dst = bm.rgba.lock().unwrap();
-            let bw = bm.width as usize;
-            let bh = bm.height as usize;
-            let x0 = region.x_min as usize;
-            let y0 = region.y_min as usize;
-            for y in 0..(sh as usize) {
-                if y0 + y >= bh {
-                    break;
-                }
-                for x in 0..(sw as usize) {
-                    if x0 + x >= bw {
-                        break;
-                    }
-                    let si = (y * sw as usize + x) * 4;
-                    let di = ((y0 + y) * bw + (x0 + x)) * 4;
-                    dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+            let rows = bitmap.height().min(bm.height.saturating_sub(region.y_min));
+            let bytes = bitmap.width().min(bm.width.saturating_sub(region.x_min)) as usize * 4;
+            if bytes > 0 {
+                for y in 0..rows as usize {
+                    let si = y * stride;
+                    let di = ((region.y_min as usize + y) * bm.width as usize + region.x_min as usize) * 4;
+                    dst[di..di + bytes].copy_from_slice(&src[si..si + bytes]);
                 }
             }
         }

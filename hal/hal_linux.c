@@ -9,7 +9,6 @@ static SDL_Window*   g_win = NULL;
 static SDL_Renderer* g_ren = NULL;
 static SDL_Texture*  g_tex = NULL;
 static SDL_AudioDeviceID g_audio_dev = 0;
-static int g_w = RUFFLE_FB_W, g_h = RUFFLE_FB_H;
 static int g_frame_count = 0;
 
 static void linux_audio_cb(void* userdata, Uint8* stream, int len) {
@@ -34,8 +33,6 @@ static uint32_t sdl_to_dom_key(SDL_Keycode sym) {
 }
 
 bool ruffle_plat_init(int width, int height) {
-    g_w = width;
-    g_h = height;
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER) != 0) {
         ruffle_log("[LINUX] SDL_Init failed: %s", SDL_GetError());
         return false;
@@ -49,7 +46,8 @@ bool ruffle_plat_init(int width, int height) {
     g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!g_ren) g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_SOFTWARE);
     if (!g_ren) return false;
-    g_tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, width, height);
+    g_tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, RUFFLE_GAME_W, RUFFLE_GAME_H);
+    if (!g_tex) return false;
 
     SDL_AudioSpec want = {0}, have = {0};
     want.freq = 48000;
@@ -75,20 +73,30 @@ bool ruffle_plat_pick_swf(const char* swf_dir, char* out_path, size_t path_sz) {
     return false;
 }
 
+static void mouse_position(int x, int y, double* mx, double* my) {
+    int w, h;
+    SDL_GetWindowSize(g_win, &w, &h);
+    *mx = (double)x * RUFFLE_GAME_W / (w > 0 ? w : 1);
+    *my = (double)y * RUFFLE_GAME_H / (h > 0 ? h : 1);
+}
+
 bool ruffle_plat_poll_events(void) {
+    double mx, my;
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         switch (ev.type) {
             case SDL_QUIT:
                 return false;
             case SDL_MOUSEMOTION:
-                ruffle_engine_mouse_move((double)ev.motion.x, (double)ev.motion.y);
+                mouse_position(ev.motion.x, ev.motion.y, &mx, &my);
+                ruffle_engine_mouse_move(mx, my);
                 break;
             case SDL_MOUSEBUTTONDOWN:
             case SDL_MOUSEBUTTONUP: {
                 uint32_t btn = (ev.button.button == SDL_BUTTON_RIGHT) ? 2 :
                                (ev.button.button == SDL_BUTTON_MIDDLE) ? 1 : 0;
-                ruffle_engine_mouse_button((double)ev.button.x, (double)ev.button.y, btn,
+                mouse_position(ev.button.x, ev.button.y, &mx, &my);
+                ruffle_engine_mouse_button(mx, my, btn,
                                            ev.type == SDL_MOUSEBUTTONDOWN ? 1 : 0);
                 break;
             }
@@ -97,6 +105,8 @@ bool ruffle_plat_poll_events(void) {
                 if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_q && (ev.key.keysym.mod & KMOD_CTRL)) {
                     return false;
                 }
+                if (ev.key.keysym.sym == SDLK_F9 && ev.type == SDL_KEYDOWN && !ev.key.repeat)
+                    ruffle_engine_toggle_widescreen();
                 uint32_t k = sdl_to_dom_key(ev.key.keysym.sym);
                 if (k) ruffle_engine_key(k, ev.type == SDL_KEYDOWN ? 1 : 0);
                 break;

@@ -21,6 +21,8 @@ double ruffle_plat_now_ms(void);
 void ruffle_plat_sleep_ms(int ms);
 
 /* Engine bridge (implemented in runtime/main.c over wasm2c ruffle_core) */
+bool ruffle_engine_widescreen(void);
+void ruffle_engine_toggle_widescreen(void);
 void ruffle_engine_mouse_move(double x, double y);
 void ruffle_engine_mouse_button(double x, double y, uint32_t btn, uint32_t down);
 void ruffle_engine_key(uint32_t code, uint32_t down);
